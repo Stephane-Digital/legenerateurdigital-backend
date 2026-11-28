@@ -602,3 +602,4 @@ def generate_live_strategist(
     except Exception:
         return _fallback_live_result("fallback_error")
 
+

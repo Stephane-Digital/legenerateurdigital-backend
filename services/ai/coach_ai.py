@@ -566,15 +566,25 @@ def generate_live_strategist(
         }
 
         resp = client.chat.completions.create(
-            model=os.getenv("OPENAI_MODEL_COACH_LIVE", os.getenv("OPENAI_MODEL_COACH", "gpt-4o-mini")),
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[
                 {"role": "system", "content": sys},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)[:14000]},
             ],
             temperature=0.72 if _clean(payload.get("regenerationId")) else 0.58,
-            max_tokens=1200,
+            max_completion_tokens=1200,
             response_format={"type": "json_object"},
         )
+
+        try:
+            logging.getLogger("uvicorn.error").info(
+                "LGD_LIVE_STRATEGIST requested_model=gpt-6-luna returned_model=%s total_tokens=%s",
+                getattr(resp, "model", None),
+                _extract_usage(getattr(resp, "usage", None)).get("total_tokens"),
+            )
+        except Exception:
+            pass
 
         content = ""
         try:

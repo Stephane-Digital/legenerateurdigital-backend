@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Any, Dict, List
 
@@ -508,14 +509,21 @@ def generate_cmo_strategy(
 
     client = _get_client()
     response = client.chat.completions.create(
-        model=_choose_model(),
+        model="gpt-6-luna",
+        reasoning_effort="none",
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT_STRATEGY},
             {"role": "user", "content": prompt},
         ],
         temperature=0.45,
-        max_tokens=1200,
+        max_completion_tokens=1200,
         response_format={"type": "json_object"},
+    )
+
+    logging.getLogger("uvicorn.error").info(
+        "LGD_MISSION_CASH requested_model=gpt-6-luna returned_model=%s total_tokens=%s",
+        getattr(response, "model", None),
+        getattr(getattr(response, "usage", None), "total_tokens", None),
     )
 
     content = ""
@@ -531,6 +539,6 @@ def generate_cmo_strategy(
     data["meta"] = {
         "module": "Stratège IA Live",
         "mode": "legacy_strategy_compat",
-        "model": _choose_model(),
+        "model": "gpt-6-luna",
     }
     return data

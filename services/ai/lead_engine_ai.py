@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import re
 from typing import Any, Iterable, Optional
 
@@ -196,7 +197,7 @@ def _get_client() -> "OpenAI":
 
 
 def _choose_model() -> str:
-    return _setting("OPENAI_LEAD_ENGINE_MODEL") or "gpt-4o-mini"
+    return "gpt-6-luna"
 
 
 def _fallback_model(primary_model: str) -> str:
@@ -1053,6 +1054,24 @@ def _text_from_responses_response(response: Any) -> str:
 def _chat_completion(client: Any, *, model: str, messages: list[dict[str, str]], char_limit: int) -> str:
     max_out = _target_output_tokens(char_limit)
 
+    if model.lower() == "gpt-6-luna":
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            reasoning_effort="none",
+            temperature=0.74,
+            max_completion_tokens=max_out,
+        )
+        usage = getattr(response, "usage", None)
+        choices = getattr(response, "choices", None) or []
+        logging.getLogger("uvicorn.error").info(
+            "LGD_LEAD_ENGINE requested_model=%s returned_model=%s total_tokens=%s finish=%s",
+            model, getattr(response, "model", None),
+            getattr(usage, "total_tokens", None),
+            getattr(choices[0], "finish_reason", None) if choices else None,
+        )
+        return _text_from_chat_response(response)
+
     try:
         if model.lower().startswith("gpt-5"):
             response = client.chat.completions.create(
@@ -1084,6 +1103,11 @@ def _chat_completion(client: Any, *, model: str, messages: list[dict[str, str]],
         else:
             raise
 
+    logging.getLogger("uvicorn.error").info(
+        "LGD_LEAD_ENGINE requested_model=%s returned_model=%s total_tokens=%s",
+        model, getattr(response, "model", None),
+        getattr(getattr(response, "usage", None), "total_tokens", None),
+    )
     return _text_from_chat_response(response)
 
 

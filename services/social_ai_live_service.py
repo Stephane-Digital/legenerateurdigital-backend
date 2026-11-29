@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import re
@@ -100,13 +101,7 @@ def _get_client() -> "OpenAI":
 
 
 def _model() -> str:
-    return (
-        os.getenv("OPENAI_MODEL_SOCIAL_AI", "").strip()
-        or os.getenv("OPENAI_MODEL_SOCIAL", "").strip()
-        or os.getenv("OPENAI_MODEL_TEXT", "").strip()
-        or os.getenv("OPENAI_MODEL", "").strip()
-        or "gpt-4o-mini"
-    )
+    return "gpt-6-luna"
 
 
 def _all_context(payload: Dict[str, Any]) -> str:
@@ -844,11 +839,16 @@ def _generate_json(prompt: str, *, max_tokens: int, temperature: float) -> Dict[
             {"role": "user", "content": prompt},
         ],
         temperature=temperature,
-        top_p=0.88,
-        frequency_penalty=0.95,
-        presence_penalty=0.75,
-        max_tokens=max_tokens,
+        reasoning_effort="none",
+        max_completion_tokens=max_tokens,
         response_format={"type": "json_object"},
+    )
+    logging.getLogger(__name__).info(
+        "LGD_SOCIAL_AI requested_model=%s returned_model=%s total_tokens=%s finish=%s",
+        _model(),
+        getattr(response, "model", None),
+        getattr(getattr(response, "usage", None), "total_tokens", None),
+        getattr(response.choices[0], "finish_reason", None),
     )
     raw = response.choices[0].message.content or ""
     if not raw.strip():

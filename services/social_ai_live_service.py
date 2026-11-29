@@ -847,7 +847,7 @@ def _generate_json(prompt: str, *, max_tokens: int, temperature: float) -> Dict[
         max_completion_tokens=max_tokens,
         response_format=response_format,
     )
-    logging.getLogger(__name__).info(
+    logging.getLogger("uvicorn.error").info(
         "LGD_SOCIAL_AI requested_model=%s returned_model=%s total_tokens=%s finish=%s",
         _model(),
         getattr(response, "model", None),

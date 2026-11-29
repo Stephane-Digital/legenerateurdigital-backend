@@ -832,6 +832,10 @@ JSON STRICT
 
 def _generate_json(prompt: str, *, max_tokens: int, temperature: float) -> Dict[str, Any]:
     client = _get_client()
+    is_post = max_tokens in (950, 1050)
+    response_format = {"type": "json_object"}
+    if is_post:
+        response_format = {"type": "json_schema", "json_schema": {"name": "social_post", "strict": True, "schema": {"type": "object", "properties": {"title": {"type": "string"}, "blocks": {"type": "array", "items": {"type": "object", "properties": {"role": {"type": "string", "enum": sorted(ALLOWED_ROLES)}, "text": {"type": "string"}}, "required": ["role", "text"], "additionalProperties": False}}, "performance": {"type": "object", "properties": {key: {"type": "string"} for key in ("recommended_format", "publish_tip", "algorithm_tip", "visual_idea", "variation_idea")}, "required": ["recommended_format", "publish_tip", "algorithm_tip", "visual_idea", "variation_idea"], "additionalProperties": False}, "angles": {"type": "array", "items": {"type": "string"}}}, "required": ["title", "blocks", "performance", "angles"], "additionalProperties": False}}}
     response = client.chat.completions.create(
         model=_model(),
         messages=[
@@ -841,7 +845,7 @@ def _generate_json(prompt: str, *, max_tokens: int, temperature: float) -> Dict[
         temperature=temperature,
         reasoning_effort="none",
         max_completion_tokens=max_tokens,
-        response_format={"type": "json_object"},
+        response_format=response_format,
     )
     logging.getLogger(__name__).info(
         "LGD_SOCIAL_AI requested_model=%s returned_model=%s total_tokens=%s finish=%s",
@@ -853,7 +857,10 @@ def _generate_json(prompt: str, *, max_tokens: int, temperature: float) -> Dict[
     raw = response.choices[0].message.content or ""
     if not raw.strip():
         raise SocialAILiveError("Réponse OpenAI vide pour Social AI LIVE.")
-    return _extract_json(raw)
+    data = _extract_json(raw)
+    if is_post and not data.get("blocks"):
+        logging.getLogger(__name__).warning("LGD_SOCIAL_AI invalid blocks; keys=%s", sorted(data.keys()))
+    return data
 
 
 def estimate_tokens(*parts: Any) -> int:

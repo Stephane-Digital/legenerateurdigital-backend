@@ -366,13 +366,7 @@ def generate_social_caption(
         + "\n- ".join(option_lines)
     )
 
-    model = (
-        os.getenv("OPENAI_MODEL_CAPTION", "").strip()
-        or os.getenv("OPENAI_MODEL_TEXT", "").strip()
-        or os.getenv("OPENAI_MODEL", "").strip()
-        or "gpt-4o-mini"
-    )
-    model = _get_model(model)
+    model = "gpt-6-luna"
 
     try:
         client = _client()
@@ -383,9 +377,16 @@ def generate_social_caption(
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.9,
-            max_tokens=500,
+            reasoning_effort="none",
+            max_completion_tokens=500,
         )
 
+        logging.getLogger("uvicorn.error").info(
+            "LGD_CAPTION requested_model=%s returned_model=%s total_tokens=%s finish=%s",
+            model, getattr(response, "model", None),
+            getattr(getattr(response, "usage", None), "total_tokens", None),
+            getattr(response.choices[0], "finish_reason", None) if response.choices else None,
+        )
         out = _extract_text(response)
         out = (out or "").strip().strip('"').strip()
         if not out:

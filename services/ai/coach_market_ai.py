@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from typing import Any, Dict, List, Optional
@@ -295,14 +296,22 @@ def generate_market_opportunities(
         }
 
         resp = client.chat.completions.create(
-            model=os.getenv("OPENAI_MODEL_COACH_MARKET", os.getenv("OPENAI_MODEL_COACH_LIVE", os.getenv("OPENAI_MODEL_COACH", "gpt-4o-mini"))),
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[
                 {"role": "system", "content": _system_prompt(plan)},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)[:14000]},
             ],
             temperature=0.78,
-            max_tokens=1800,
+            max_completion_tokens=1800,
             response_format={"type": "json_object"},
+        )
+
+        logging.getLogger("uvicorn.error").info(
+            "LGD_MARKET_ANALYSIS requested_model=gpt-6-luna returned_model=%s total_tokens=%s finish=%s",
+            getattr(resp, "model", None),
+            getattr(getattr(resp, "usage", None), "total_tokens", None),
+            getattr(resp.choices[0], "finish_reason", None) if resp.choices else None,
         )
 
         content = ""

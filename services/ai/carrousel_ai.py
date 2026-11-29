@@ -1,5 +1,6 @@
 import openai
 import re
+import logging
 
 
 def generate_preset_ai(payload: dict):
@@ -8,11 +9,16 @@ def generate_preset_ai(payload: dict):
     slides_count = payload.get("slides_count", 6)
 
     response = openai.chat.completions.create(
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
+        reasoning_effort="none",
         messages=[
             {"role": "system", "content": "Tu génères des carrousels structurés."},
             {"role": "user", "content": f"{prompt}\nNombre de slides : {slides_count}"}
         ],
+    )
+    logging.getLogger("uvicorn.error").info(
+        "LGD_CARROUSEL operation=preset requested_model=gpt-6-luna returned_model=%s total_tokens=%s finish=%s",
+        response.model, getattr(response.usage, "total_tokens", None), response.choices[0].finish_reason,
     )
 
     text = response.choices[0].message.content
@@ -31,11 +37,16 @@ def generate_background_ai(payload: dict):
         return {"background": None}
 
     response = openai.chat.completions.create(
-        model="gpt-4.1-mini",
+        model="gpt-6-luna",
+        reasoning_effort="none",
         messages=[
             {"role": "system", "content": "Décris un background simple pour un carrousel."},
             {"role": "user", "content": prompt}
         ],
+    )
+    logging.getLogger("uvicorn.error").info(
+        "LGD_CARROUSEL operation=background requested_model=gpt-6-luna returned_model=%s total_tokens=%s finish=%s",
+        response.model, getattr(response.usage, "total_tokens", None), response.choices[0].finish_reason,
     )
 
     text = response.choices[0].message.content

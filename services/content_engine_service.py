@@ -1,6 +1,7 @@
 # C:\LGD\legenerateurdigital_backend\services\content_engine_service.py
 
 import os
+import logging
 from openai import OpenAI
 from config.settings import settings
 
@@ -80,6 +81,8 @@ def generate_ai_text(
     frequency_penalty: float | None = None,
     presence_penalty: float | None = None,
     max_tokens: int | None = None,
+    *,
+    model_override: str | None = None,
 ) -> str:
     """
     Génère un texte avec l'IA en fonction du prompt.
@@ -107,7 +110,7 @@ def generate_ai_text(
     )
 
     model = os.getenv("OPENAI_MODEL", "").strip() or os.getenv("OPENAI_MODEL_TEXT", "").strip() or "gpt-4o-mini"
-    model = _get_model(model)
+    model = _get_model(model_override or model)
 
     # Réglages par défaut optimisés pour le copywriting LGD.
     temp = 0.82 if temperature is None else float(temperature)
@@ -118,18 +121,36 @@ def generate_ai_text(
 
     try:
         client = _client()
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=temp,
-            top_p=nucleus,
-            frequency_penalty=freq,
-            presence_penalty=presence,
-            max_tokens=tokens,
-        )
+        if model_override == "gpt-6-luna":
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                reasoning_effort="none",
+                temperature=temp,
+                max_completion_tokens=tokens,
+            )
+            logging.getLogger("uvicorn.error").info(
+                "LGD_EMAILING requested_model=%s returned_model=%s total_tokens=%s finish=%s",
+                model, getattr(response, "model", None),
+                getattr(getattr(response, "usage", None), "total_tokens", None),
+                getattr(response.choices[0], "finish_reason", None) if response.choices else None,
+            )
+        else:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=temp,
+                top_p=nucleus,
+                frequency_penalty=freq,
+                presence_penalty=presence,
+                max_tokens=tokens,
+            )
 
         out = _extract_text(response)
         if not out:

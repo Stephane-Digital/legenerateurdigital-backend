@@ -552,3 +552,191 @@ def rename_formaction(item_id: int, payload: Dict[str, Any], db: Session = Depen
     item = _row_to_item(row)
     db.commit()
     return item
+
+
+# S4.5.A — independent, account-scoped FormAction progress.
+_FORMACTION_SKILLS = {
+    "fondations": [
+        "Marketing digital",
+        "MRR, PLR et affiliation",
+        "Mindset entrepreneurial",
+        "Objectifs financiers",
+        "Organisation et productivité",
+        "Peurs et blocages",
+        "Choix de niche",
+        "Client idéal",
+        "Positionnement",
+        "Identité de marque"
+    ],
+    "produits": [
+        "Idée de produit",
+        "Étude de marché",
+        "Offre attractive",
+        "Proposition de valeur",
+        "Prix de vente",
+        "Ebook",
+        "Formation en ligne",
+        "Templates Canva",
+        "Produit PLR",
+        "Lead Magnet",
+        "Gamme de produits"
+    ],
+    "technique": [
+        "Systeme.io",
+        "Tunnel de vente",
+        "Page de capture",
+        "Page de vente",
+        "Page de paiement",
+        "Page de remerciement",
+        "Stripe et PayPal",
+        "Nom de domaine",
+        "Beacons",
+        "Stan Store",
+        "Livraison des produits",
+        "Automatisation"
+    ],
+    "reseaux": [
+        "Profil Instagram",
+        "Instagram",
+        "TikTok",
+        "Facebook",
+        "Pinterest",
+        "YouTube",
+        "Marketing Faceless",
+        "Personal Branding",
+        "Reels",
+        "Carrousels",
+        "Stories",
+        "Contenus viraux",
+        "Hashtags et SEO social",
+        "Calendrier éditorial",
+        "Communauté",
+        "Analyse des performances"
+    ],
+    "contenu": [
+        "Canva",
+        "CapCut",
+        "ChatGPT et IA",
+        "Hooks",
+        "Storytelling",
+        "Copywriting",
+        "Légendes",
+        "CTA",
+        "Scripts vidéo",
+        "UGC",
+        "Recyclage de contenus"
+    ],
+    "acquisition": [
+        "Génération de leads",
+        "Lead Magnet",
+        "Liste email",
+        "Prospection organique",
+        "Messages privés",
+        "ManyChat",
+        "Qualification",
+        "Meta Ads",
+        "TikTok Ads"
+    ],
+    "email": [
+        "Autorépondeur",
+        "Séquence de bienvenue",
+        "Nurturing",
+        "Séquence de vente",
+        "Relance prospects",
+        "Paniers abandonnés",
+        "Segmentation",
+        "Fidélisation",
+        "Analyse des performances"
+    ],
+    "vente": [
+        "Psychologie de la vente",
+        "Persuasion",
+        "Vente en DM",
+        "Objections",
+        "Closing",
+        "Lancement",
+        "Promotions",
+        "Upsell et Downsell",
+        "Vente additionnelle",
+        "Optimisation de conversion"
+    ],
+    "monetisation": [
+        "Revente MRR",
+        "Produits PLR",
+        "Affiliation",
+        "Produits propres",
+        "Prestations digitales",
+        "Monétisation sociale",
+        "Revenus récurrents",
+        "Diversification",
+        "Scaling"
+    ],
+    "gestion": [
+        "Microentreprise",
+        "Obligations légales",
+        "Fiscalité",
+        "Facturation",
+        "CGV",
+        "RGPD",
+        "Chiffre d'affaires",
+        "Rentabilité",
+        "Droits et licences"
+    ]
+}
+
+
+def _ensure_formaction_progress(db: Session) -> None:
+    db.execute(text("""
+        CREATE TABLE IF NOT EXISTS formaction_progress (
+            user_id BIGINT NOT NULL,
+            universe_id TEXT NOT NULL,
+            skill TEXT NOT NULL,
+            state INTEGER NOT NULL CHECK (state IN (1, 3)),
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, universe_id, skill)
+        )
+    """))
+    db.commit()
+
+
+@router.get("/formaction/progress")
+def get_formaction_progress(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    uid = _current_user_id(current_user)
+    _ensure_formaction_progress(db)
+    _ensure_content_json_column(db)
+    states = {}
+    rows = db.execute(text("SELECT universe_id, skill, state FROM formaction_progress WHERE user_id = :uid"), {"uid": uid}).mappings().all()
+    for row in rows:
+        if row["skill"] in _FORMACTION_SKILLS.get(row["universe_id"], []):
+            states.setdefault(row["universe_id"], {})[row["skill"]] = row["state"]
+    docs = db.execute(text("SELECT content_json FROM library_items WHERE user_id = :uid AND file_url LIKE :pattern"), {"uid": uid, "pattern": "/uploads/library/lgd_formaction_v1__%"}).mappings().all()
+    for row in docs:
+        data = _safe_json_loads(row["content_json"])
+        if not isinstance(data, dict) or data.get("kind") != "lgd_formaction_v1" or not isinstance(data.get("content"), str) or not data["content"].strip():
+            continue
+        universe, skill = data.get("universeId"), data.get("skill")
+        if isinstance(universe, str) and isinstance(skill, str) and skill in _FORMACTION_SKILLS.get(universe, []):
+            group = states.setdefault(universe, {})
+            group[skill] = max(group.get(skill, 0), 2)
+    return {"states": states}
+
+
+@router.post("/formaction/progress")
+def set_formaction_progress(payload: Dict[str, Any], db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    uid = _current_user_id(current_user)
+    universe, skill, state = payload.get("universeId"), payload.get("skill"), payload.get("state")
+    if not isinstance(universe, str) or not isinstance(skill, str) or skill not in _FORMACTION_SKILLS.get(universe, []) or type(state) is not int or state not in (1, 3):
+        raise HTTPException(status_code=400, detail="Invalid FormAction progress")
+    if state == 3 and payload.get("confirmed") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required")
+    _ensure_formaction_progress(db)
+    row = db.execute(text("""
+        INSERT INTO formaction_progress (user_id, universe_id, skill, state)
+        VALUES (:uid, :universe, :skill, :state)
+        ON CONFLICT (user_id, universe_id, skill) DO UPDATE
+        SET state = GREATEST(formaction_progress.state, EXCLUDED.state),
+            updated_at = CURRENT_TIMESTAMP
+        RETURNING state
+    """), {"uid": uid, "universe": universe, "skill": skill, "state": state}).scalar_one()
+    db.commit()
+    return {"universeId": universe, "skill": skill, "state": row}

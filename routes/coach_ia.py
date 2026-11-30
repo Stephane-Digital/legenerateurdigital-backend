@@ -222,7 +222,9 @@ def chat(
       so the header (/ai-quota) reflects real consumption.
     """
     user_id = _current_user_id(current_user)
-    if payload.conversation_mode and len(payload.message.strip()) > MAX_USER_CHARS:
+    resume_deliverable = payload.message.startswith("FormAction 360° — ") and "\n\n--- Livrable enregistré ---\n" in payload.message
+    conversation_limit = 8000 if resume_deliverable else MAX_USER_CHARS
+    if payload.conversation_mode and len(payload.message.strip()) > conversation_limit:
         raise HTTPException(status_code=422, detail="Message de conversation trop long")
 
     # S3.B : seule la conversation libre réutilise l'historique serveur.

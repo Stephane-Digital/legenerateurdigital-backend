@@ -365,6 +365,18 @@ async def save_draft(
     if data is None:
         raise HTTPException(status_code=400, detail="Missing data")
 
+    if kind == "lgd_formaction_v1":
+        if not isinstance(data, dict) or data.get("kind") != kind or not isinstance(data.get("content"), str):
+            raise HTTPException(status_code=400, detail="Invalid deliverable")
+        _ensure_content_json_column(db)
+        rows = db.execute(text("SELECT id, user_id, title, description, file_url, created_at, content_json FROM library_items WHERE user_id = :uid AND file_url LIKE :pattern ORDER BY id DESC"), {"uid": user_id, "pattern": "/uploads/library/lgd_formaction_v1__%"}).mappings().all()
+        for row in rows:
+            previous = _safe_json_loads(row.get("content_json"))
+            if isinstance(previous, dict) and all(previous.get(k) == data.get(k) for k in ("kind", "universeId", "skill", "content")):
+                item = _row_to_item(row)
+                db.commit()
+                return item
+
     import uuid
     token = uuid.uuid4().hex
     stored_name = f"{kind}__{token}.json"
@@ -526,3 +538,17 @@ def delete_item_alias(
     current_user: User = Depends(get_current_user),
 ):
     return delete_item(item_id=item_id, db=db, current_user=current_user)
+
+
+@router.patch("/formaction/{item_id}/title")
+def rename_formaction(item_id: int, payload: Dict[str, Any], db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    user_id = _current_user_id(current_user)
+    title = payload.get("title")
+    if not isinstance(title, str) or not title.strip() or len(title.strip()) > 120:
+        raise HTTPException(status_code=400, detail="Invalid title")
+    row = db.execute(text("UPDATE library_items SET title = :title WHERE id = :id AND user_id = :uid AND file_url LIKE :pattern RETURNING id, user_id, title, description, file_url, created_at"), {"title": title.strip(), "id": item_id, "uid": user_id, "pattern": "/uploads/library/lgd_formaction_v1__%"}).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Deliverable not found")
+    item = _row_to_item(row)
+    db.commit()
+    return item

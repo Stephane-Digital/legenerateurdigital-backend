@@ -235,38 +235,27 @@ def chat(
     # On enrichit le contexte avec le profil persistant + intention projet détectée.
     # Le cerveau métier reste dans services/ai/coach_ai.py.
     profile_context = _read_user_profile_context(db, user_id)
-    # S3.C.2 : identifier un choix explicite, sans reclasser une simple question.
+    # TER: the guided Coach project is authoritative, never a chat inference.
     existing_project = profile_context.get("alex_business_project")
     existing_project = existing_project if isinstance(existing_project, dict) else {}
-    memory = profile_context.get("alex_conversation_v1")
-    active_project = memory.get("active_project") if isinstance(memory, dict) else None
-    isolated = payload.conversation_mode and isinstance(active_project, dict)
-    if isolated:
-        existing_project = active_project
-    project_intent = (
-        detect_explicit_project(payload.message, existing_project)
-        if payload.conversation_mode else _detect_project_type(payload.message)
-    )
-
-    # Ne jamais injecter tout l'historique privé dans le profil/context de la réponse.
-    profile_context.pop("alex_conversation_v1", None)
-    coach_context: Dict[str, Any] = {
-        **profile_context,
-        "alex_business_project": {
-            **(profile_context.get("alex_business_project") or {}),
-            **project_intent,
-        },
-    }
-
-    project_changed = bool(payload.conversation_mode and
-                           explicit_project_switch(payload.message, existing_project, project_intent))
-    if project_changed:
-        history = []
-    if payload.conversation_mode and (project_changed or isolated):
-        # Conversation-specific project: never merge old FormAction or niche data.
-        coach_context = {"alex_business_project": {**({} if project_changed else existing_project), **project_intent}}
-    is_commercial = bool(payload.conversation_mode and not project_changed and
-                         commercial_question(payload.message.strip(), coach_context))
+    memory = profile_context.pop("alex_conversation_v1", None)
+    snapshot = profile_context.get("coach_v2")
+    form = snapshot.get("context") if isinstance(snapshot, dict) else None
+    project_intent = {} if payload.conversation_mode else _detect_project_type(payload.message)
+    coach_context = {**profile_context, "alex_business_project": {**existing_project, **project_intent}}
+    project_changed = False
+    if payload.conversation_mode:
+        official = dict(existing_project) if isinstance(form, dict) else {}
+        if isinstance(form, dict):
+            for key in ("offerDescription", "targetAudienceDescription", "businessModel", "customObjective", "businessGoal", "timePerDay"):
+                if form.get(key) is not None:
+                    official[key] = form[key]
+        coach_context = {"alex_business_project": official, "coach_v2": snapshot if isinstance(form, dict) else None}
+        previous = memory.get("active_project") if isinstance(memory, dict) else None
+        project_changed = previous != official
+        if project_changed:
+            history = []
+    is_commercial = bool(payload.conversation_mode and commercial_question(payload.message.strip(), coach_context))
     progress = progress_context(db, user_id, exclude_recent=True) if payload.conversation_mode and not project_changed and not is_commercial else ""
     if progress:
         coach_context["alex_progress_evidence"] = progress
@@ -298,7 +287,7 @@ def chat(
         if reserved_quota is None:
             raise HTTPException(status_code=402, detail="Quota IA atteint")
 
-    if project_intent and not is_commercial and not (payload.conversation_mode and (project_changed or isolated)):
+    if project_intent and not is_commercial and not payload.conversation_mode:
         _write_project_intent_if_needed(db, user_id, project_intent)
 
     # Generate response (provider usage may be included)
@@ -334,7 +323,7 @@ def chat(
     saved_messages = None
     if payload.conversation_mode and reply and isinstance(result, dict) and result.get("source") in ("openai", "lgd_commercial_reference"):
         try:
-            saved_messages = append_exchange(db, user_id, payload.message, reply, project_changed=project_changed, commercial=is_commercial, active_project=coach_context["alex_business_project"] if (project_changed or isolated) and not is_commercial else None)
+            saved_messages = append_exchange(db, user_id, payload.message, reply, project_changed=project_changed, commercial=is_commercial, active_project=coach_context["alex_business_project"] if not is_commercial else None)
             memory_saved = True
         except Exception:
             db.rollback()

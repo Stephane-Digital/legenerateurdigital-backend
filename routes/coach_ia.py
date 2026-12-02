@@ -284,6 +284,26 @@ def chat(
                     }
                 except Exception:
                     logger.warning("Alex library evidence unavailable", exc_info=True)
+                try:
+                    from sqlalchemy import text
+                    with db.begin_nested():
+                        rows = db.execute(text("""
+                            SELECT id, reseau, statut, date_programmee, published_at,
+                                   CAST(contenu AS jsonb) ->> 'title' AS title
+                            FROM social_posts
+                            WHERE user_id = :uid
+                            AND CAST(contenu AS jsonb) ->> 'alex_mission_id' = :mid
+                            ORDER BY id DESC LIMIT 10
+                        """), {"uid": user_id, "mid": mission_id}).mappings().all()
+                    coach_context["alex_planner_evidence"] = {
+                        "mission_id": mission_id,
+                        "posts": [{key: str(row[key])[:180] if row[key] is not None else None
+                                   for key in ("id", "reseau", "statut", "date_programmee", "published_at", "title")}
+                                  for row in rows],
+                    }
+                except Exception:
+                    logger.warning("Alex planner evidence unavailable", exc_info=True)
+
 
     # Ensure the canonical global bucket exists and reserve before OpenAI call.
     try:

@@ -260,6 +260,31 @@ def chat(
     if progress:
         coach_context["alex_progress_evidence"] = progress
 
+    # S4.9.C.2: preuves serveur, limitées au compte et à la mission active.
+    if payload.conversation_mode and not is_commercial and isinstance(snapshot, dict):
+        today = snapshot.get("today")
+        roadmap = snapshot.get("roadmap")
+        if isinstance(today, dict) and isinstance(form, dict):
+            started = form.get("startedAtISO") or (roadmap.get("createdAtISO") if isinstance(roadmap, dict) else None)
+            week, day = today.get("weekIndex"), today.get("dayIndex")
+            if started and week is not None and day is not None:
+                mission_id = f"alex-v2:{started}:{week}:{day}"
+                try:
+                    from sqlalchemy import text
+                    with db.begin_nested():
+                        rows = db.execute(text("""
+                            SELECT id, title, created_at FROM library_items
+                            WHERE user_id = :uid
+                            AND CAST(content_json AS jsonb) -> 'payload' ->> 'alex_mission_id' = :mid
+                            ORDER BY id DESC LIMIT 10
+                        """), {"uid": user_id, "mid": mission_id}).mappings().all()
+                    coach_context["alex_library_evidence"] = {
+                        "mission_id": mission_id,
+                        "archives": [{"id": row["id"], "title": str(row["title"])[:180], "created_at": str(row["created_at"])} for row in rows],
+                    }
+                except Exception:
+                    logger.warning("Alex library evidence unavailable", exc_info=True)
+
     # Ensure the canonical global bucket exists and reserve before OpenAI call.
     try:
         q = get_or_create_quota(db, user_id, feature="global")

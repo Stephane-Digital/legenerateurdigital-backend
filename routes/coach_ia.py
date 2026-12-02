@@ -223,6 +223,47 @@ def _active_mission_completed(snapshot: dict) -> bool:
     return bool(matching and matching[-1].get("done") is True)
 
 
+def _declared_mission_kpi(db: Session, uid: int, message: str, snapshot: Any) -> Optional[str]:
+    """Explicit, mission-scoped external KPI declaration; no AI or automatic completion."""
+    import re
+    import unicodedata
+    from datetime import datetime, timezone
+    msg = "".join(c for c in unicodedata.normalize("NFKD", message.lower().replace("’", "'")) if not unicodedata.combining(c)).strip().rstrip(".! ")
+    declaration = re.fullmatch(r"(?:j'ai obtenu\s+)?(\d{1,6}) conversations? qualifiees?", msg)
+    confirm = msg == "je confirme"
+    if not declaration and not confirm:
+        return None
+    if not isinstance(snapshot, dict):
+        return "Aucune mission active disponible pour enregistrer ce résultat."
+    today = snapshot.get("today") or {}
+    form = snapshot.get("context") or {}
+    roadmap = snapshot.get("roadmap") or {}
+    mission = today.get("mission") or {}
+    started = form.get("startedAtISO") or roadmap.get("createdAtISO")
+    if not started or today.get("weekIndex") is None or today.get("dayIndex") is None:
+        return "Impossible d'identifier la mission active."
+    mid = f"alex-v2:{started}:{today['weekIndex']}:{today['dayIndex']}"
+    if str(mission.get("kpiLabel") or "").strip().lower() != "conversations qualifiées":
+        return "Ce résultat ne correspond pas au KPI de ta mission actuelle."
+    if _active_mission_completed(snapshot):
+        return "Cette mission est déjà terminée. Aucun résultat n'a été modifié."
+    if write_profile_patch is None:
+        return "Enregistrement indisponible. Aucun résultat modifié."
+    profile = _read_user_profile_context(db, uid)
+    pending = profile.get("alex_pending_kpi") or {}
+    if declaration:
+        value = int(declaration.group(1))
+        write_profile_patch(db, uid, patch={"alex_pending_kpi": {"mission_id": mid, "value": value, "status": "pending"}})
+        return f"Pour **{mission.get('title')}**, tu déclares **{value} conversations qualifiées**. Réponds « Je confirme » pour enregistrer ce résultat déclaré."
+    if pending.get("mission_id") != mid or pending.get("status") != "pending":
+        return "Aucun résultat en attente de confirmation pour cette mission."
+    value = pending.get("value")
+    if type(value) is not int or value < 0:
+        return "Résultat invalide. Aucun enregistrement effectué."
+    write_profile_patch(db, uid, patch={"alex_pending_kpi": {"status": "confirmed"}, "alex_declared_kpis": {mid: {"value": value, "label": mission["kpiLabel"], "source": "user_declared", "confirmed_at": datetime.now(timezone.utc).isoformat()}}})
+    return f"**Résultat enregistré : {value} conversations qualifiées** pour « {mission.get('title')} ». Ce résultat est déclaré par toi. La mission reste à valider dans ton parcours."
+
+
 def _local_consultation(message: str, context: dict, quota: Any) -> Optional[str]:
     """Strict read-only questions; ambiguous or creative requests stay with AI."""
     import re
@@ -429,6 +470,8 @@ def chat(
         logger.exception("Echec de lecture des quotas Coach Chat")
         raise
     local_reply = _local_consultation(payload.message, coach_context, q) if payload.conversation_mode and not is_commercial else None
+    if payload.conversation_mode and not is_commercial and not project_changed and local_reply is None:
+        local_reply = _declared_mission_kpi(db, user_id, payload.message, snapshot)
     if is_commercial or local_reply is not None:
         reserved_tokens = 0
         reserved_quota = q

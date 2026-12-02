@@ -256,6 +256,56 @@ def _local_consultation(message: str, context: dict, quota: Any) -> Optional[str
         return intro + "\n\n" + "\n".join(f"- {row.get('title')} — {row.get('created_at')}" for row in rows) + "\n\nArchivage confirmé, pas publication."
     return intro + "\n\n" + "\n".join(f"- {row.get('title') or 'Publication'} — {row.get('reseau')} — {row.get('date_programmee')} — statut : {row.get('statut')}" for row in rows) + "\n\nLe statut publié correspond à une confirmation enregistrée dans LGD, pas à une vérification directe du réseau."
  
+
+@router.get("/mission-verification")
+def mission_verification(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """Read-only preflight; no AI, quota debit or progression mutation."""
+    import re
+    import unicodedata
+    from sqlalchemy import text
+    uid = _current_user_id(current_user)
+    snapshot = _read_user_profile_context(db, uid).get("coach_v2")
+    today = snapshot.get("today") if isinstance(snapshot, dict) else None
+    form = snapshot.get("context") if isinstance(snapshot, dict) else None
+    roadmap = snapshot.get("roadmap") if isinstance(snapshot, dict) else None
+    if not isinstance(today, dict) or not isinstance(form, dict):
+        return {"status": "unavailable", "ready": False, "tokens_consumed": 0}
+    mission = today.get("mission")
+    started = form.get("startedAtISO") or (roadmap.get("createdAtISO") if isinstance(roadmap, dict) else None)
+    week, day = today.get("weekIndex"), today.get("dayIndex")
+    if not isinstance(mission, dict) or not started or week is None or day is None:
+        return {"status": "unavailable", "ready": False, "tokens_consumed": 0}
+    mid = f"alex-v2:{started}:{week}:{day}"
+    title = str(mission.get("title") or "")
+    normalized = "".join(c for c in unicodedata.normalize("NFD", title.lower()) if not unicodedata.combining(c))
+    publication = mission.get("type") == "content" and mission.get("format") in ("post", "story", "carrousel") and not re.match(r"^(bio\b|bilan\b|audit\b|analyse\b)", normalized) and form.get("businessGoal") != "objectif_personnalise"
+    result = {"mission_id": mid, "title": title, "week": week, "day": day,
+              "kpi": mission.get("kpiLabel"), "tokens_consumed": 0,
+              "ready": False, "completed": bool(today.get("completedAtISO"))}
+    if not publication:
+        return {**result, "status": "manual_review", "checks": []}
+    try:
+        with db.begin_nested():
+            archives = db.execute(text("""
+                SELECT id FROM library_items WHERE user_id = :uid
+                AND CAST(content_json AS jsonb) -> 'payload' ->> 'alex_mission_id' = :mid
+                LIMIT 1
+            """), {"uid": uid, "mid": mid}).first()
+            posts = db.execute(text("""
+                SELECT statut, date_programmee FROM social_posts WHERE user_id = :uid
+                AND CAST(contenu AS jsonb) ->> 'alex_mission_id' = :mid
+            """), {"uid": uid, "mid": mid}).mappings().all()
+        checks = [
+            {"key": "archive", "ok": archives is not None},
+            {"key": "scheduled", "ok": any(p["date_programmee"] is not None for p in posts)},
+            {"key": "published", "ok": any(p["statut"] == "published" and p["date_programmee"] is not None for p in posts)},
+        ]
+        return {**result, "status": "evidence_review", "checks": checks,
+                "publication_evidence_ready": all(c["ok"] for c in checks)}
+    except Exception:
+        logger.warning("Alex mission verification unavailable", exc_info=True)
+        return {**result, "status": "unavailable", "checks": []}
+
 @router.post("/chat")
 def chat(
     payload: ChatIn,

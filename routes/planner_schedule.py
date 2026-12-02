@@ -321,6 +321,7 @@ def _content_summary(content: Any, fallback_title: Optional[str] = None, fallbac
 
     return {
         "type": post_type,
+        **({"alex_mission_id": obj["alex_mission_id"]} if isinstance(obj.get("alex_mission_id"), str) and 0 < len(obj["alex_mission_id"]) <= 256 else {}),
         "format": obj.get("format") or post_type,
         "title": _short(title, 180),
         "titre": _short(title, 180),

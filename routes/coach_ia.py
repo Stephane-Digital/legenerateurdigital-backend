@@ -209,6 +209,53 @@ def delete_my_conversation(
     return {"messages": [], "deleted": True}
 
 
+
+def _local_consultation(message: str, context: dict, quota: Any) -> Optional[str]:
+    """Strict read-only questions; ambiguous or creative requests stay with AI."""
+    import re
+    import unicodedata
+    msg = unicodedata.normalize("NFKD", message.lower().replace("’", "'"))
+    msg = "".join(c for c in msg if not unicodedata.combining(c))
+    msg = re.sub(r"^\s*alex\s*,\s*", "", msg).strip().rstrip(" ?.!").strip()
+    patterns = {
+        "mission": r"(?:quelle est ma mission actuelle|quelle est ma mission du jour|est-ce que tu as acces a la derniere mission dans coach alex)",
+        "library": r"quelles creations ai-je enregistrees (?:dans la bibliotheque )?pour ma mission actuelle",
+        "planner": r"ai-je (?:programme|planifie) une publication pour ma mission actuelle",
+        "published": r"est-ce que ma publication a ete effectuee",
+        "done": r"est-ce que ma mission est terminee",
+        "quota": r"combien de tokens me reste-t-il",
+    }
+    kind = next((k for k, p in patterns.items() if re.fullmatch(p, msg)), None)
+    if kind is None:
+        return None
+    if kind == "quota":
+        return f"Il te reste **{_quota_snapshot(quota)['remaining']:,} tokens**.".replace(",", " ")
+    snapshot = context.get("coach_v2")
+    today = snapshot.get("today") if isinstance(snapshot, dict) else None
+    mission = today.get("mission") if isinstance(today, dict) else None
+    if not isinstance(mission, dict) or not mission.get("title"):
+        return "Je ne retrouve pas de mission courante dans les données enregistrées du parcours."
+    title = str(mission["title"])
+    intro = f"Ta mission enregistrée : **{title}** (semaine {today.get('weekIndex', '?')}, jour {today.get('dayIndex', '?')})."
+    if kind == "mission":
+        return intro + "\n\nObjectif : " + str(mission.get("objective") or "Non renseigné") + "\n\nKPI : " + str(mission.get("kpiLabel") or "Non renseigné")
+    if kind == "done":
+        if today.get("completedAtISO"):
+            return intro + "\n\nElle est marquée comme terminée dans le parcours. Ce statut ne prouve pas à lui seul que le KPI a été atteint."
+        return intro + "\n\nElle n'est pas marquée comme terminée dans le parcours. KPI attendu : " + str(mission.get("kpiLabel") or "Non renseigné") + "."
+    key = "alex_library_evidence" if kind == "library" else "alex_planner_evidence"
+    evidence = context.get(key)
+    if not isinstance(evidence, dict):
+        return intro + "\n\nLes données de cette source ne sont pas disponibles pour cette mission."
+    rows = evidence.get("archives" if kind == "library" else "posts", [])
+    if kind == "published":
+        rows = [row for row in rows if row.get("statut") == "published"]
+    if not rows:
+        return intro + "\n\n" + {"library": "Aucune création associée retrouvée dans la Bibliothèque.", "planner": "Aucune publication associée retrouvée dans le Planner.", "published": "Aucune confirmation de publication associée retrouvée dans le Planner."}[kind]
+    if kind == "library":
+        return intro + "\n\n" + "\n".join(f"- {row.get('title')} — {row.get('created_at')}" for row in rows) + "\n\nArchivage confirmé, pas publication."
+    return intro + "\n\n" + "\n".join(f"- {row.get('title') or 'Publication'} — {row.get('reseau')} — {row.get('date_programmee')} — statut : {row.get('statut')}" for row in rows) + "\n\nLe statut publié correspond à une confirmation enregistrée dans LGD, pas à une vérification directe du réseau."
+ 
 @router.post("/chat")
 def chat(
     payload: ChatIn,
@@ -311,7 +358,8 @@ def chat(
     except Exception:
         logger.exception("Echec de lecture des quotas Coach Chat")
         raise
-    if is_commercial:
+    local_reply = _local_consultation(payload.message, coach_context, q) if payload.conversation_mode and not is_commercial else None
+    if is_commercial or local_reply is not None:
         reserved_tokens = 0
         reserved_quota = q
     else:
@@ -336,7 +384,9 @@ def chat(
         _write_project_intent_if_needed(db, user_id, project_intent)
 
     # Generate response (provider usage may be included)
-    if is_commercial:
+    if local_reply is not None:
+        result = {"reply": local_reply, "source": "lgd_local_consultation"}
+    elif is_commercial:
         result = {"reply": commercial_reply(), "source": "lgd_commercial_reference"}
     else:
         result = generate_coach_reply(
@@ -366,7 +416,7 @@ def chat(
 
     memory_saved = False
     saved_messages = None
-    if payload.conversation_mode and reply and isinstance(result, dict) and result.get("source") in ("openai", "lgd_commercial_reference"):
+    if payload.conversation_mode and reply and isinstance(result, dict) and result.get("source") in ("openai", "lgd_commercial_reference", "lgd_local_consultation"):
         try:
             saved_messages = append_exchange(db, user_id, payload.message, reply, project_changed=project_changed, commercial=is_commercial, active_project=coach_context["alex_business_project"] if not is_commercial else None)
             memory_saved = True

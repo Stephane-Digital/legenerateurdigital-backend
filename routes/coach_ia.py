@@ -210,6 +210,19 @@ def delete_my_conversation(
 
 
 
+def _active_mission_completed(snapshot: dict) -> bool:
+    today = snapshot.get("today")
+    if not isinstance(today, dict) or snapshot.get("stage") in ("WELCOME", "ONBOARDING", "PLAN_OVERVIEW", "MISSION_TODAY", "COMMIT_REQUIRED", "EXECUTION", "FEEDBACK"):
+        return False
+    logs = snapshot.get("logs")
+    if not today.get("completedAtISO") or not isinstance(logs, list):
+        return False
+    matching = [log for log in logs if isinstance(log, dict)
+                and log.get("weekIndex") == today.get("weekIndex")
+                and log.get("dayIndex") == today.get("dayIndex")]
+    return bool(matching and matching[-1].get("done") is True)
+
+
 def _local_consultation(message: str, context: dict, quota: Any) -> Optional[str]:
     """Strict read-only questions; ambiguous or creative requests stay with AI."""
     import re
@@ -222,7 +235,7 @@ def _local_consultation(message: str, context: dict, quota: Any) -> Optional[str
         "library": r"quelles creations ai-je enregistrees (?:dans la bibliotheque )?pour ma mission actuelle",
         "planner": r"ai-je (?:programme|planifie) une publication pour ma mission actuelle",
         "published": r"est-ce que ma publication a ete effectuee",
-        "done": r"est-ce que ma mission est terminee",
+        "done": r"(?:est-ce que ma mission est terminee|dis ce qui est valide en mission et ce qu\x27il me reste a faire si ce n\x27est pas valide)",
         "quota": r"combien de tokens me reste-t-il",
     }
     kind = next((k for k, p in patterns.items() if re.fullmatch(p, msg)), None)
@@ -240,7 +253,7 @@ def _local_consultation(message: str, context: dict, quota: Any) -> Optional[str
     if kind == "mission":
         return intro + "\n\nObjectif : " + str(mission.get("objective") or "Non renseigné") + "\n\nKPI : " + str(mission.get("kpiLabel") or "Non renseigné")
     if kind == "done":
-        if today.get("completedAtISO"):
+        if _active_mission_completed(snapshot):
             return intro + "\n\nElle est marquée comme terminée dans le parcours. Ce statut ne prouve pas à lui seul que le KPI a été atteint."
         return intro + "\n\nElle n'est pas marquée comme terminée dans le parcours. KPI attendu : " + str(mission.get("kpiLabel") or "Non renseigné") + "."
     key = "alex_library_evidence" if kind == "library" else "alex_planner_evidence"
@@ -281,7 +294,7 @@ def mission_verification(current_user=Depends(get_current_user), db: Session = D
     publication = mission.get("type") == "content" and mission.get("format") in ("post", "story", "carrousel") and not re.match(r"^(bio\b|bilan\b|audit\b|analyse\b)", normalized) and form.get("businessGoal") != "objectif_personnalise"
     result = {"mission_id": mid, "title": title, "week": week, "day": day,
               "kpi": mission.get("kpiLabel"), "tokens_consumed": 0,
-              "ready": False, "completed": bool(today.get("completedAtISO"))}
+              "ready": False, "completed": _active_mission_completed(snapshot)}
     if not publication:
         return {**result, "status": "manual_review", "checks": []}
     try:
@@ -338,6 +351,13 @@ def chat(
     memory = profile_context.pop("alex_conversation_v1", None)
     snapshot = profile_context.get("coach_v2")
     form = snapshot.get("context") if isinstance(snapshot, dict) else None
+    if payload.conversation_mode and isinstance(snapshot, dict) and isinstance(snapshot.get("today"), dict):
+        # Normalize the read-only chat view, never mutate the stored progression.
+        active = dict(snapshot["today"])
+        if not _active_mission_completed(snapshot):
+            active["completedAtISO"] = None
+        snapshot = {**snapshot, "today": active}
+        profile_context["coach_v2"] = snapshot
     project_intent = {} if payload.conversation_mode else _detect_project_type(payload.message)
     coach_context = {**profile_context, "alex_business_project": {**existing_project, **project_intent}}
     project_changed = False

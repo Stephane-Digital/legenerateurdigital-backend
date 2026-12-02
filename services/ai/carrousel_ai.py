@@ -23,6 +23,14 @@ def generate_preset_ai(payload: dict):
 
     text = response.choices[0].message.content
     slides = parse_slides_from_text(text)
+    if payload.get("mission_format") == "alex_v1":
+        matches = re.findall(r"(?im)^\s*\*\*Slide\s+\d+\*\*\s*[:\-]?\s*(.*?)(?=^\s*\*\*Slide\s+\d+\*\*|\Z)", text or "", re.DOTALL)
+        mission_slides = []
+        for block in matches:
+            lines = [line.strip().strip("*").strip() for line in block.splitlines() if line.strip()]
+            if len(lines) >= 2:
+                mission_slides.append({"title": lines[0], "text": "\n".join(lines[1:])})
+        return {"title": "Carrousel IA", "slides": mission_slides}
 
     return {
         "title": "Carrousel IA",

@@ -410,7 +410,13 @@ def chat(
                     official[key] = form[key]
         coach_context = {"alex_business_project": official, "coach_v2": snapshot if isinstance(form, dict) else None}
         previous = memory.get("active_project") if isinstance(memory, dict) else None
-        project_changed = previous != official
+        # S6.B.3: memory revisions and resource updates are not new projects.
+        # Keep the onboarding run in the conversation identity.
+        official["_conversation_project_scope"] = form.get("startedAtISO") if isinstance(form, dict) else None
+        identity_keys = ("_conversation_project_scope", "offerDescription", "businessModel", "customObjective")
+        project_changed = not isinstance(previous, dict) or any(
+            previous.get(key) != official.get(key) for key in identity_keys
+        )
         if project_changed:
             history = []
     is_commercial = bool(payload.conversation_mode and commercial_question(payload.message.strip(), coach_context))

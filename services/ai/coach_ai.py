@@ -701,6 +701,18 @@ Ne suis pas un calendrier prédéfini. Ne confonds pas un sommaire accepté avec
 ni une déclaration utilisateur avec une preuve vérifiée. Si un prérequis déterminant est inconnu,
 pose une seule question ciblée avant de recommander une action dépendante de ce prérequis.
 Ne redemande pas les acquis connus. Ne présume ni consentement marketing, ni publication, ni vente.
+Une observation de source strategic_confirmation et de statut declared est une réponse explicite de
+l'utilisateur à une question stratégique. Exploite-la comme état de travail actuel, sans la transformer
+en preuve externe. Le champ générique needs_confirmation ou requires_confirmation indique seulement
+l'absence de preuve indépendante, pas une obligation de reposer la question. En l'absence de contradiction
+ou de changement concret ultérieur, ne demande pas si la situation a changé depuis cette déclaration.
+Si le contexte contient just_confirmed, cette réponse vient d'être donnée dans la requête actuelle.
+Ne pose aucune nouvelle question de confirmation dans cette réponse : propose une action concrète,
+réversible et réalisable à partir de ce qui est connu, sans présumer les prérequis encore inconnus.
+Par exemple, si un produit reste à rédiger et son plan est accepté, propose de rédiger une partie
+précise du produit avec le coach, pas de vérifier à nouveau si le produit est terminé.
+Si le produit est déclaré prêt mais que sa mise en vente n'est pas établie, propose de préparer
+ou contrôler les éléments de vente sans prétendre qu'ils existent ni lancer une campagne.
 Choisis le module adapté, sans imposer l'éditeur de contenu. Aucun résultat financier garanti.
 Réponds uniquement en JSON avec les clés suivantes:
 diagnostic, priority, rationale, expectedResult, module, confirmationQuestion.
@@ -742,6 +754,9 @@ def generate_strategic_decision(context: Dict[str, Any]) -> Dict[str, Any]:
             decision[key] = value.strip()
         if decision["module"] not in {"coach", "lead_engine", "emailing", "editor", "strategist", "planner"}:
             raise ValueError("invalid module")
+        if context.get("just_confirmed") and decision["confirmationQuestion"]:
+            return {"success": False, "error": "strategic_confirmation_repeated",
+                    "usage": _extract_usage(getattr(response, "usage", None))}
         if decision["confirmationQuestion"] and decision["module"] != "coach":
             raise ValueError("confirmation requires coach")
         return {"success": True, "source": "openai", "decision": decision,

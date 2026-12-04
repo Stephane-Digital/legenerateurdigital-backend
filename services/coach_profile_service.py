@@ -190,6 +190,10 @@ def write_profile_replace(
     # conversationnel, géré uniquement par les routes /coach/conversation.
     current = _safe_json_loads(cp.profile_json)
     next_profile = dict(profile or {})
+    # Dynamic mission activation is server-owned, never accepted from legacy snapshots.
+    next_profile.pop("alex_dynamic_mission_v1", None)
+    if "alex_dynamic_mission_v1" in current:
+        next_profile["alex_dynamic_mission_v1"] = current["alex_dynamic_mission_v1"]
     if "alex_conversation_v1" in current:
         next_profile["alex_conversation_v1"] = current["alex_conversation_v1"]
     # A legacy full-profile write must not erase the V4 memory.
@@ -233,7 +237,7 @@ def write_profile_patch(
     current = _safe_json_loads(cp.profile_json)
     if patch and isinstance(patch, dict):
         # deep merge LGD — protège les sous-objets persistants comme alex_business_project.
-        current = _deep_merge(current, patch)
+        current = _deep_merge(current, {k: v for k, v in patch.items() if k != "alex_dynamic_mission_v1"})
 
     cp.profile_json = _safe_json_dumps(current)
 

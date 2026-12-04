@@ -268,3 +268,24 @@ def get_my_business_memory_diagnostic(db: Session = Depends(get_db), user=Depend
         "consolidated_items": [{"kind": item["kind"], "title": item["title"], "statuses": item["observed_statuses"]} for item in view.get("items", [])],
         "note": "Read-only projection; does not prove OpenAI received the context."
     })
+
+
+@router.post("/business-memory-recover")
+def recover_my_business_memory(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Explicit, idempotent recovery for the authenticated account only."""
+    import json
+    from datetime import datetime
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json, recover_scoped_acquis
+    cp = db.query(CoachProfile).filter(CoachProfile.user_id == _user_id_from_user(user)).populate_existing().with_for_update().one_or_none()
+    if cp is None:
+        return {"recovered": 0, "reason": "profile_missing"}
+    profile = _parse_json(cp.profile_json)
+    count = recover_scoped_acquis(profile)
+    if count:
+        cp.profile_json = json.dumps(profile, ensure_ascii=False)
+        cp.updated_at = datetime.utcnow()
+        db.commit()
+    else:
+        db.rollback()
+    return {"recovered": count}

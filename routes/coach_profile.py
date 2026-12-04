@@ -253,7 +253,19 @@ def get_my_business_memory_diagnostic(db: Session = Depends(get_db), user=Depend
         records = list(obj(memory.get(kind)).values())
         counts[kind] = {"total": len(records), "matching_scope": sum(1 for r in records if isinstance(r, dict) and scope and r.get("project_scope") == scope)}
     view = consolidated_acquis(official, scope, conversation)
+    from copy import deepcopy
+    from services.alex_conversation_service import recover_scoped_acquis
+    simulated_profile = deepcopy(profile)
+    recovery_trace = {}
+    simulated_count = recover_scoped_acquis(simulated_profile, trace=recovery_trace)
+    simulated_project = obj(simulated_profile.get("alex_business_project"))
+    simulated_official = dict(official)
+    simulated_official["business_memory_v4"] = simulated_project.get("business_memory_v4")
+    simulated_view = consolidated_acquis(simulated_official, scope, conversation)
     return JSONResponse(headers={"Cache-Control": "no-store"}, content={
+        "recovery_trace": recovery_trace,
+        "simulated_recovered": simulated_count,
+        "simulated_consolidated_count": len(simulated_view.get("items", [])),
         "profile_exists": cp is not None,
         "scope_present": bool(scope),
         "identity_present": bool(identity),

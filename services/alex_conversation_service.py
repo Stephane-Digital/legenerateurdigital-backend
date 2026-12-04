@@ -102,7 +102,7 @@ def compact_history(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
     return result
 
 
-def append_exchange(db: Session, user_id: int, message: str, answer: str, *, project_changed: bool = False, commercial: bool = False, active_project: Dict[str, Any] | None = None) -> List[Dict[str, str]]:
+def append_exchange(db: Session, user_id: int, message: str, answer: str, *, project_changed: bool = False, commercial: bool = False, active_project: Dict[str, Any] | None = None, memory_candidates: Any = None) -> List[Dict[str, str]]:
     user_text = _text(message, MAX_USER_CHARS)
     assistant_text = _text(answer, MAX_ASSISTANT_CHARS)
     if not user_text or not assistant_text:
@@ -155,6 +155,39 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
                         "proposal_message_id": previous["id"],
                         "recorded_at": now,
                     }
+                    revision = memory.get("revision", 0)
+                    memory["revision"] = (revision if type(revision) is int and revision >= 0 else 0) + 1
+    # S6.B.4: semantic candidates are untrusted; persist only source-backed observations.
+    if not commercial and scope and isinstance(project, dict) and isinstance(active_project, dict) and isinstance(memory_candidates, list):
+        if scope == active_project.get("_conversation_project_scope") and project.get("offerDescription") == active_project.get("offerDescription"):
+            memory = project.setdefault("business_memory_v4", {})
+            allowed = {"deliverables": {"proposed", "accepted", "in_progress", "declared_completed"},
+                       "decisions": {"decided"}, "open_questions": {"open"}}
+            changed = False
+            if isinstance(memory, dict):
+                for index, candidate in enumerate(memory_candidates[:4]):
+                    if not isinstance(candidate, dict):
+                        continue
+                    kind = _text(candidate.get("kind"), 40)
+                    status = _text(candidate.get("status"), 40)
+                    title = _text(candidate.get("title"), 180)
+                    content = _text(candidate.get("content"), 2400)
+                    evidence = _text(candidate.get("evidence"), 600)
+                    source_text = assistant_text if status in ("proposed", "open") else user_text
+                    if status not in allowed.get(kind, set()) or not title or not content or not evidence or evidence not in source_text:
+                        continue
+                    records = memory.setdefault(kind, {})
+                    if not isinstance(records, dict):
+                        continue
+                    records[stored[-2]["id"] + "_" + str(index)] = {
+                        "title": title, "content": content, "status": status,
+                        "source": "ai_conversation_candidate", "evidence": evidence,
+                        "project_scope": scope, "recorded_at": now,
+                        "source_message_id": stored[-1 if status in ("proposed", "open") else -2]["id"],
+                        "requires_confirmation": True,
+                    }
+                    changed = True
+                if changed:
                     revision = memory.get("revision", 0)
                     memory["revision"] = (revision if type(revision) is int and revision >= 0 else 0) + 1
     cp.profile_json = json.dumps(profile, ensure_ascii=False)

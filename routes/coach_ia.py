@@ -718,7 +718,15 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
     reserved = update_quota(db, uid, reserved_tokens, feature="global")
     if reserved is None:
         raise HTTPException(status_code=402, detail="Quota IA atteint")
-    result = generate_strategic_decision(context)
+    # Keep request-local evidence separate from the persisted context fingerprint.
+    # The answer has already been committed and remains a declaration, not external proof.
+    decision_context = dict(context)
+    if confirmation is not None:
+        decision_context["just_confirmed"] = {
+            "question": question, "answer": answer, "status": "declared",
+            "source": "strategic_confirmation"
+        }
+    result = generate_strategic_decision(decision_context)
     # Reject stale recommendations after a project or evidence change during generation.
     new_scope, new_fingerprint, _, _, _ = load_context()
     if new_scope != scope or new_fingerprint != fingerprint:

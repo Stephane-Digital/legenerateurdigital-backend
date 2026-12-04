@@ -337,46 +337,65 @@ def consolidated_acquis(project: Dict[str, Any], scope: str | None, conversation
     return {"project_scope": scope, "items": items[:12], "note": "Observations non vérifiées. Confirmer les contradictions et ne pas déduire la finalisation du produit."}
 
 
-def recover_scoped_acquis(profile: Dict[str, Any]) -> int:
+def recover_scoped_acquis(profile: Dict[str, Any], trace: Dict[str, Any] | None = None) -> int:
     """Persist explicit historical acceptances only within a proven project boundary."""
     import re
+    trace = trace if trace is not None else {}
+    trace.update({"stage": "identity", "pairs": 0, "accepted": 0, "rejections": []})
     project = profile.get("alex_business_project")
     snapshot = profile.get("coach_v2")
     context = snapshot.get("context") if isinstance(snapshot, dict) else None
     raw = profile.get(MEMORY_KEY)
     if not all(isinstance(v, dict) for v in (project, context, raw)):
+        trace['stage'] = 'missing_profile_sections'
         return 0
     scope = context.get("startedAtISO")
     identity = raw.get("active_project")
     if not scope or not isinstance(identity, dict) or identity.get("_conversation_project_scope") != scope:
+        trace['stage'] = 'scope_mismatch'
         return 0
     if identity.get("offerDescription") != context.get("offerDescription") or project.get("offerDescription") != identity.get("offerDescription"):
+        trace['stage'] = 'offer_mismatch'
+        trace['offer_matches_context'] = identity.get('offerDescription') == context.get('offerDescription')
+        trace['offer_matches_project'] = project.get('offerDescription') == identity.get('offerDescription')
         return 0
     messages = _valid_messages(profile)
     boundary = raw.get("project_start_id")
     start = next((i for i, m in enumerate(messages) if boundary and m["id"] == boundary), None)
+    trace['history_count'] = len(messages)
+    trace['boundary_index'] = start
     if start is None:
+        trace['stage'] = 'boundary_missing'
         return 0
+    trace['scoped_count'] = len(messages[start:])
     messages = _without_commercial_pairs(messages[start:])
+    trace['filtered_count'] = len(messages)
+    trace['stage'] = 'selection'
     pending = []
     for previous, current in zip(messages, messages[1:]):
         if previous["role"] != "assistant" or current["role"] != "user":
             continue
+        trace["pairs"] += 1
         match = re.fullmatch(r"(?:le |la |ce |cette |ton |ta )?(sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?:[.!]|\s*[,]?\s+(?:tu peux continuer|on peut continuer)[.!]?)?", current["content"].strip(), re.I)
         if not match:
+            trace['rejections'].append({'pair': trace['pairs'], 'reason': 'acceptance_pattern_mismatch', 'outline_phrase_present': 'sommaire me convient' in current['content'].casefold()})
             continue
+        trace['accepted'] += 1
         pending.append((current["id"], {"title": match.group(1), "status": "accepted",
             "source": "recovered_conversation", "project_scope": scope,
             "user_statement": current["content"], "proposal_text": previous["content"],
             "proposal_message_id": previous["id"], "source_message_id": current["id"],
             "recorded_at": current["created_at"], "requires_confirmation": True}))
     if not pending:
+        trace['stage'] = 'no_acceptance'
         return 0
     memory = project.setdefault("business_memory_v4", {})
     if not isinstance(memory, dict):
+        trace['stage'] = 'invalid_memory'
         return 0
     records = memory.setdefault("deliverables", {})
     if not isinstance(records, dict):
+        trace['stage'] = 'invalid_deliverables'
         return 0
     count = 0
     for key, record in pending:
@@ -387,4 +406,7 @@ def recover_scoped_acquis(profile: Dict[str, Any]) -> int:
     if count:
         revision = memory.get("revision")
         memory["revision"] = (revision if type(revision) is int and revision >= 0 else 0) + 1
+    trace['stage'] = 'complete'
+    trace['new_records'] = count
+    trace['duplicates'] = len(pending) - count
     return count

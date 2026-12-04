@@ -667,6 +667,12 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
         context = {"project": {k: form[k] for k in fields if k in form},
                    "resources": obj(project.get("businessResourcesV3")),
                    "acquis": view}
+        # Prefer exact declared daily availability; legacy context uses minute buckets.
+        minutes = context["resources"].get("dailyMinutes")
+        if type(minutes) is not int or minutes <= 0:
+            legacy = form.get("timePerDay")
+            minutes = int(legacy) if str(legacy) in {"30", "60", "90"} else 30
+        context["mission_budget_minutes"] = min(minutes, 1440)
         # Bound each observation while retaining valid JSON and explicit evidence.
         for item in view.get("items", []):
             for observation in item.get("observations", []):
@@ -736,6 +742,9 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
             "scope": scope, "fingerprint": hashlib.sha256(fingerprint.encode()).hexdigest(),
             "question": result["decision"]["confirmationQuestion"],
             "exp": int(datetime.now(timezone.utc).timestamp()) + 1800}, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    if isinstance(result.get("mission"), dict):
+        result["mission"]["project_scope"] = scope
+        result["mission"]["context_fingerprint"] = hashlib.sha256(fingerprint.encode()).hexdigest()
     result["project_scope"] = scope
     result["tokens_consumed"] = reserved_tokens
     result["quota"] = _quota_snapshot(reserved)

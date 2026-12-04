@@ -283,7 +283,7 @@ def get_my_business_memory_diagnostic(db: Session = Depends(get_db), user=Depend
 
 
 @router.post("/business-memory-recover")
-def recover_my_business_memory(db: Session = Depends(get_db), user=Depends(get_current_user)):
+def recover_my_business_memory(db: Session = Depends(get_db), user=Depends(get_current_user), confirmed_legacy: dict | None = None):
     """Explicit, idempotent recovery for the authenticated account only."""
     import json
     from datetime import datetime
@@ -293,7 +293,7 @@ def recover_my_business_memory(db: Session = Depends(get_db), user=Depends(get_c
     if cp is None:
         return {"recovered": 0, "reason": "profile_missing"}
     profile = _parse_json(cp.profile_json)
-    count = recover_scoped_acquis(profile)
+    count = recover_scoped_acquis(profile, confirmed_legacy=confirmed_legacy)
     if count:
         cp.profile_json = json.dumps(profile, ensure_ascii=False)
         cp.updated_at = datetime.utcnow()

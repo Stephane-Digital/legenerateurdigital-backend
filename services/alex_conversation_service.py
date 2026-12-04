@@ -339,7 +339,7 @@ def consolidated_acquis(project: Dict[str, Any], scope: str | None, conversation
     return {"project_scope": scope, "items": items[:12], "note": "Observations non vérifiées. Confirmer les contradictions et ne pas déduire la finalisation du produit."}
 
 
-def recover_scoped_acquis(profile: Dict[str, Any], trace: Dict[str, Any] | None = None) -> int:
+def recover_scoped_acquis(profile: Dict[str, Any], trace: Dict[str, Any] | None = None, confirmed_legacy: Dict[str, Any] | None = None) -> int:
     """Persist explicit historical acceptances only within a proven project boundary."""
     import re
     trace = trace if trace is not None else {}
@@ -372,6 +372,8 @@ def recover_scoped_acquis(profile: Dict[str, Any], trace: Dict[str, Any] | None 
     # Legacy messages before the boundary are not automatically attributable.
     # Expose only acceptance metadata, never their text, for a targeted review.
     trace['legacy_acceptance_candidates'] = []
+    trace['project_scope'] = scope
+    confirmed_pending = []
     for index in range(1, start):
         previous, current = messages[index - 1], messages[index]
         if previous['role'] != 'assistant' or current['role'] != 'user':
@@ -379,11 +381,15 @@ def recover_scoped_acquis(profile: Dict[str, Any], trace: Dict[str, Any] | None 
         match = re.fullmatch(r'(?:le |la |ce |cette |ton |ta )?(sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?:[.!]|\s*[,]?\s+(?:tu peux continuer|on peut continuer)[.!]?)?', current['content'].strip(), re.I)
         if match:
             trace['legacy_acceptance_candidates'].append({'index': index, 'title': match.group(1), 'source_message_id': current['id'], 'proposal_message_id': previous['id'], 'requires_project_confirmation': True})
+            if isinstance(confirmed_legacy, dict) and confirmed_legacy.get('confirm_project') is True and confirmed_legacy.get('project_scope') == scope and confirmed_legacy.get('source_message_id') == current['id'] and confirmed_legacy.get('proposal_message_id') == previous['id']:
+                if len(_without_commercial_pairs([previous, current])) != 2:
+                    continue
+                confirmed_pending.append((current['id'], {'title': match.group(1), 'status': 'accepted', 'source': 'recovered_conversation', 'project_scope': scope, 'user_statement': current['content'], 'proposal_text': previous['content'], 'proposal_message_id': previous['id'], 'source_message_id': current['id'], 'recorded_at': current['created_at'], 'requires_confirmation': True, 'project_attribution': 'explicit_user_confirmation'}))
     trace['scoped_count'] = len(messages[start:])
     messages = _without_commercial_pairs(messages[start:])
     trace['filtered_count'] = len(messages)
     trace['stage'] = 'selection'
-    pending = []
+    pending = list(confirmed_pending)
     for previous, current in zip(messages, messages[1:]):
         if previous["role"] != "assistant" or current["role"] != "user":
             continue

@@ -627,6 +627,10 @@ def live_strategist(
 
 
 
+class StrategicActivationIn(BaseModel):
+    activation_token: str = Field(..., min_length=1, max_length=24000)
+
+
 class StrategicConfirmationIn(BaseModel):
     confirmation_token: str = Field(..., min_length=1, max_length=12000)
     answer: str = Field(..., min_length=1, max_length=1500)
@@ -634,7 +638,7 @@ class StrategicConfirmationIn(BaseModel):
 
 @router.post("/strategic-decision")
 def strategic_decision(current_user=Depends(get_current_user), db: Session = Depends(get_db),
-                       confirmation: Optional[StrategicConfirmationIn] = None):
+                       confirmation: Optional[StrategicConfirmationIn | StrategicActivationIn] = None):
     """S6.C.1: explicit, quota-controlled preview; never changes the active mission."""
     import json
     import hashlib
@@ -683,6 +687,34 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
         return scope, encoded, context, cp, profile
 
     scope, fingerprint, context, cp, profile = load_context()
+    if isinstance(confirmation, StrategicActivationIn):
+        try:
+            claims = jwt.decode(confirmation.activation_token, JWT_SECRET, algorithms=[JWT_ALGORITHM],
+                                audience="lgd-strategic-activation")
+        except JWTError:
+            raise HTTPException(status_code=409, detail="Proposition expirée ou invalide")
+        scope, fingerprint, context, cp, profile = load_context(lock=True)
+        mission = claims.get("mission")
+        if (claims.get("uid") != uid or claims.get("scope") != scope or not isinstance(mission, dict)
+                or mission.get("context_fingerprint") != hashlib.sha256(fingerprint.encode()).hexdigest()):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Proposition obsolète ou projet différent")
+        active = profile.get("alex_dynamic_mission_v1")
+        mission_id = hashlib.sha256(confirmation.activation_token.encode()).hexdigest()
+        if isinstance(active, dict) and active.get("project_scope") == scope:
+            if active.get("id") == mission_id:
+                db.rollback()
+                return {"success": True, "mission": active}
+            if active.get("status") == "active":
+                db.rollback()
+                raise HTTPException(status_code=409, detail="Une mission dynamique est déjà active")
+        active = dict(mission, id=mission_id, status="active",
+                      activated_at=datetime.now(timezone.utc).isoformat())
+        profile["alex_dynamic_mission_v1"] = active
+        cp.profile_json = json.dumps(profile, ensure_ascii=False)
+        db.add(cp)
+        db.commit()
+        return {"success": True, "mission": active}
     if confirmation is not None:
         try:
             claims = jwt.decode(confirmation.confirmation_token, JWT_SECRET, algorithms=[JWT_ALGORITHM], audience="lgd-strategic-confirmation")
@@ -745,6 +777,11 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
     if isinstance(result.get("mission"), dict):
         result["mission"]["project_scope"] = scope
         result["mission"]["context_fingerprint"] = hashlib.sha256(fingerprint.encode()).hexdigest()
+        result["activation_token"] = jwt.encode({
+            "aud": "lgd-strategic-activation", "uid": uid, "scope": scope,
+            "mission": result["mission"],
+            "exp": int(datetime.now(timezone.utc).timestamp()) + 1800
+        }, JWT_SECRET, algorithm=JWT_ALGORITHM)
     result["project_scope"] = scope
     result["tokens_consumed"] = reserved_tokens
     result["quota"] = _quota_snapshot(reserved)

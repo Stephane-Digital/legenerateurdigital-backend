@@ -786,3 +786,71 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
     result["tokens_consumed"] = reserved_tokens
     result["quota"] = _quota_snapshot(reserved)
     return result
+
+
+class DynamicMissionReviewIn(BaseModel):
+    mission_id: str = Field(..., min_length=64, max_length=64)
+    deliverable: str = Field(..., min_length=1, max_length=16000)
+
+
+@router.post("/strategic-mission/review")
+def review_strategic_mission(payload: DynamicMissionReviewIn,
+                             current_user=Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+    """S6.C.7.2: scoped review preview; never completes or modifies a mission."""
+    import json
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json
+    from services.ai.coach_ai import review_dynamic_mission
+
+    uid = _current_user_id(current_user)
+    deliverable = payload.deliverable.strip()
+    if not deliverable:
+        raise HTTPException(status_code=422, detail="Livrable vide")
+
+    def load_active():
+        cp = db.query(CoachProfile).filter(
+            CoachProfile.user_id == uid
+        ).populate_existing().one_or_none()
+        profile = _parse_json(cp.profile_json) if cp is not None else {}
+        project = profile.get("alex_business_project") or {}
+        form = (profile.get("coach_v2") or {}).get("context") or {}
+        active = profile.get("alex_dynamic_mission_v1")
+        scope = form.get("startedAtISO")
+        if (not scope or not project.get("offerDescription")
+                or project.get("offerDescription") != form.get("offerDescription")
+                or not isinstance(active, dict)
+                or active.get("project_scope") != scope
+                or active.get("id") != payload.mission_id
+                or active.get("status") != "active"):
+            raise HTTPException(status_code=409, detail="Mission active ou projet non concordant")
+        criteria = active.get("validationCriteria")
+        if (not isinstance(criteria, list) or not 1 <= len(criteria) <= 4
+                or any(not isinstance(c, str) or not c.strip() or len(c) > 400 for c in criteria)):
+            raise HTTPException(status_code=409, detail="Critères de mission invalides")
+        return active, json.dumps(active, ensure_ascii=False, sort_keys=True)
+
+    mission, fingerprint = load_active()
+    # Reserve using the existing canonical global + daily quota mechanism.
+    reserved_tokens = max(1800, _estimate_tokens(fingerprint + deliverable) + 2400)
+    q = get_or_create_quota(db, uid, feature="global")
+    if _quota_snapshot(q)["remaining"] < reserved_tokens:
+        db.rollback()
+        raise HTTPException(status_code=402, detail="Quota IA insuffisant")
+    reserved = update_quota(db, uid, reserved_tokens, feature="global")
+    if reserved is None:
+        db.rollback()
+        raise HTTPException(status_code=402, detail="Quota IA atteint")
+    quota = _quota_snapshot(reserved)
+    db.rollback()
+    result = review_dynamic_mission(mission, deliverable)
+    try:
+        _, current_fingerprint = load_active()
+    except HTTPException:
+        current_fingerprint = None
+    if current_fingerprint != fingerprint:
+        return {"success": False, "error": "mission_context_changed",
+                "tokens_consumed": reserved_tokens, "quota": quota}
+    return {**result, "mission_id": payload.mission_id,
+            "project_scope": mission["project_scope"], "review_only": True,
+            "tokens_consumed": reserved_tokens, "quota": quota}

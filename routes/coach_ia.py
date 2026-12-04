@@ -627,10 +627,20 @@ def live_strategist(
 
 
 
+class StrategicConfirmationIn(BaseModel):
+    confirmation_token: str = Field(..., min_length=1, max_length=12000)
+    answer: str = Field(..., min_length=1, max_length=1500)
+
+
 @router.post("/strategic-decision")
-def strategic_decision(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+def strategic_decision(current_user=Depends(get_current_user), db: Session = Depends(get_db),
+                       confirmation: Optional[StrategicConfirmationIn] = None):
     """S6.C.1: explicit, quota-controlled preview; never changes the active mission."""
     import json
+    import hashlib
+    from datetime import datetime, timezone
+    from jose import jwt, JWTError
+    from routes.auth import JWT_SECRET, JWT_ALGORITHM
     from models.coach_profile_model import CoachProfile
     from services.alex_conversation_service import _parse_json, consolidated_acquis
     from services.ai.coach_ai import generate_strategic_decision
@@ -640,8 +650,9 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
     def obj(value):
         return value if isinstance(value, dict) else {}
 
-    def load_context():
-        cp = db.query(CoachProfile).filter(CoachProfile.user_id == uid).populate_existing().one_or_none()
+    def load_context(lock=False):
+        query = db.query(CoachProfile).filter(CoachProfile.user_id == uid).populate_existing()
+        cp = (query.with_for_update() if lock else query).one_or_none()
         profile = _parse_json(cp.profile_json) if cp is not None else {}
         project = obj(profile.get("alex_business_project"))
         form = obj(obj(profile.get("coach_v2")).get("context"))
@@ -663,9 +674,43 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
         encoded = json.dumps(context, ensure_ascii=False, sort_keys=True)
         if len(encoded) > 24000:
             raise HTTPException(status_code=422, detail="Contexte stratégique trop volumineux")
-        return scope, encoded, context
+        return scope, encoded, context, cp, profile
 
-    scope, fingerprint, context = load_context()
+    scope, fingerprint, context, cp, profile = load_context()
+    if confirmation is not None:
+        try:
+            claims = jwt.decode(confirmation.confirmation_token, JWT_SECRET, algorithms=[JWT_ALGORITHM], audience="lgd-strategic-confirmation")
+        except JWTError:
+            raise HTTPException(status_code=409, detail="Question expirée ou invalide")
+        answer = confirmation.answer.strip()
+        if not answer:
+            raise HTTPException(status_code=422, detail="Réponse vide")
+        scope, fingerprint, context, cp, profile = load_context(lock=True)
+        digest = hashlib.sha256(fingerprint.encode()).hexdigest()
+        if claims.get("uid") != uid or claims.get("scope") != scope or claims.get("fingerprint") != digest:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Question obsolète ou projet différent")
+        question = claims.get("question")
+        if not isinstance(question, str) or not question.strip():
+            db.rollback()
+            raise HTTPException(status_code=422, detail="Question invalide")
+        project = profile["alex_business_project"]
+        memory = project.setdefault("business_memory_v4", {})
+        decisions = memory.setdefault("decisions", {})
+        key = "strategic_" + hashlib.sha256(confirmation.confirmation_token.encode()).hexdigest()
+        if key in decisions:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Réponse déjà enregistrée")
+        decisions[key] = {"title": question[:180], "content": question + "\\nRéponse utilisateur : " + answer,
+                          "evidence": answer, "status": "declared", "source": "strategic_confirmation",
+                          "project_scope": scope, "recorded_at": datetime.now(timezone.utc).isoformat(),
+                          "requires_confirmation": True}
+        revision = memory.get("revision", 0)
+        memory["revision"] = (revision if type(revision) is int and revision >= 0 else 0) + 1
+        cp.profile_json = json.dumps(profile, ensure_ascii=False)
+        db.add(cp)
+        db.commit()
+        scope, fingerprint, context, cp, profile = load_context()
     q = get_or_create_quota(db, uid, feature="global")
     reserved_tokens = max(1800, _estimate_tokens(fingerprint) + 2400)
     if _quota_snapshot(q)["remaining"] < reserved_tokens:
@@ -675,9 +720,14 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
         raise HTTPException(status_code=402, detail="Quota IA atteint")
     result = generate_strategic_decision(context)
     # Reject stale recommendations after a project or evidence change during generation.
-    new_scope, new_fingerprint, _ = load_context()
+    new_scope, new_fingerprint, _, _, _ = load_context()
     if new_scope != scope or new_fingerprint != fingerprint:
         return {"success": False, "error": "strategic_context_changed", "tokens_consumed": reserved_tokens}
+    if result.get("success") and result.get("decision", {}).get("confirmationQuestion"):
+        result["confirmation_token"] = jwt.encode({"aud": "lgd-strategic-confirmation", "uid": uid,
+            "scope": scope, "fingerprint": hashlib.sha256(fingerprint.encode()).hexdigest(),
+            "question": result["decision"]["confirmationQuestion"],
+            "exp": int(datetime.now(timezone.utc).timestamp()) + 1800}, JWT_SECRET, algorithm=JWT_ALGORITHM)
     result["project_scope"] = scope
     result["tokens_consumed"] = reserved_tokens
     result["quota"] = _quota_snapshot(reserved)

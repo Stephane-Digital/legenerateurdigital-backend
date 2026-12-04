@@ -851,6 +851,98 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
     if current_fingerprint != fingerprint:
         return {"success": False, "error": "mission_context_changed",
                 "tokens_consumed": reserved_tokens, "quota": quota}
+    if result.get("success") and result.get("eligible") and result.get("source") == "openai":
+        import hashlib
+        from datetime import datetime, timezone
+        from jose import jwt
+        from routes.auth import JWT_SECRET, JWT_ALGORITHM
+        result["completion_token"] = jwt.encode({
+            "aud": "lgd-mission-completion", "uid": uid,
+            "scope": mission["project_scope"], "mid": payload.mission_id,
+            "fingerprint": hashlib.sha256(fingerprint.encode()).hexdigest(),
+            "digest": hashlib.sha256(deliverable.encode()).hexdigest(),
+            "checks": result["checks"], "summary": result["summary"],
+            "exp": int(datetime.now(timezone.utc).timestamp()) + 1800,
+        }, JWT_SECRET, algorithm=JWT_ALGORITHM)
     return {**result, "mission_id": payload.mission_id,
             "project_scope": mission["project_scope"], "review_only": True,
             "tokens_consumed": reserved_tokens, "quota": quota}
+
+
+class DynamicMissionCompleteIn(DynamicMissionReviewIn):
+    completion_token: str = Field(..., min_length=1, max_length=24000)
+    confirm: bool = False
+
+
+@router.post("/strategic-mission/complete")
+def complete_strategic_mission(payload: DynamicMissionCompleteIn,
+                               current_user=Depends(get_current_user),
+                               db: Session = Depends(get_db)):
+    """S6.C.7.4: explicit, signed, scoped completion; no additional AI call."""
+    import json
+    import hashlib
+    from datetime import datetime, timezone
+    from jose import jwt, JWTError
+    from routes.auth import JWT_SECRET, JWT_ALGORITHM
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json
+
+    uid = _current_user_id(current_user)
+    if not payload.confirm:
+        raise HTTPException(status_code=422, detail="Confirmation explicite requise")
+    deliverable = payload.deliverable.strip()
+    digest = hashlib.sha256(deliverable.encode()).hexdigest()
+    try:
+        claims = jwt.decode(payload.completion_token, JWT_SECRET, algorithms=[JWT_ALGORITHM],
+                            audience="lgd-mission-completion", options={"require_exp": True})
+    except JWTError:
+        raise HTTPException(status_code=409, detail="Évaluation expirée ou invalide")
+    if (not deliverable or claims.get("uid") != uid or claims.get("mid") != payload.mission_id
+            or claims.get("digest") != digest):
+        raise HTTPException(status_code=409, detail="Livrable ou évaluation non concordant")
+    cp = db.query(CoachProfile).filter(CoachProfile.user_id == uid).populate_existing().with_for_update().one_or_none()
+    try:
+        profile = _parse_json(cp.profile_json) if cp is not None else {}
+        project = profile.get("alex_business_project") or {}
+        form = (profile.get("coach_v2") or {}).get("context") or {}
+        active = profile.get("alex_dynamic_mission_v1")
+        scope = form.get("startedAtISO")
+        if (not scope or scope != claims.get("scope") or not project.get("offerDescription")
+                or project.get("offerDescription") != form.get("offerDescription")
+                or not isinstance(active, dict) or active.get("project_scope") != scope
+                or active.get("id") != payload.mission_id):
+            raise HTTPException(status_code=409, detail="Mission ou projet non concordant")
+        memory = project.setdefault("business_memory_v4", {})
+        records = memory.setdefault("deliverables", {})
+        results = memory.setdefault("mission_results", {})
+        key = "dynamic_" + payload.mission_id
+        if active.get("status") == "completed" and records.get(key, {}).get("content_digest") == digest and results.get(key, {}).get("project_scope") == scope:
+            db.rollback()
+            return {"success": True, "mission": active, "already_completed": True, "tokens_consumed": 0}
+        fingerprint = hashlib.sha256(json.dumps(active, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        checks = claims.get("checks")
+        if (active.get("status") != "active" or fingerprint != claims.get("fingerprint")
+                or not isinstance(checks, list) or not checks
+                or any(not isinstance(c, dict) or c.get("status") != "met" for c in checks)
+                or [c.get("criterion") for c in checks] != active.get("validationCriteria")
+                or key in records or key in results):
+            raise HTTPException(status_code=409, detail="Évaluation ou mission devenue invalide")
+        now = datetime.now(timezone.utc).isoformat()
+        records[key] = {"title": active["title"], "content": deliverable, "content_digest": digest,
+                        "status": "accepted", "source": "dynamic_mission_review", "project_scope": scope,
+                        "recorded_at": now, "evidence": "Livrable évalué et confirmé par l'utilisateur",
+                        "requires_confirmation": False, "mission_id": payload.mission_id}
+        results[key] = {"title": active["title"], "status": "completed", "project_scope": scope,
+                        "recorded_at": now, "checks": checks, "summary": claims["summary"],
+                        "deliverable_key": key, "source": "dynamic_mission_review"}
+        revision = memory.get("revision", 0)
+        memory["revision"] = (revision if type(revision) is int and revision >= 0 else 0) + 1
+        completed = {**active, "status": "completed", "completed_at": now}
+        profile["alex_dynamic_mission_v1"] = completed
+        cp.profile_json = json.dumps(profile, ensure_ascii=False)
+        db.add(cp)
+        db.commit()
+        return {"success": True, "mission": completed, "already_completed": False, "tokens_consumed": 0}
+    except Exception:
+        db.rollback()
+        raise

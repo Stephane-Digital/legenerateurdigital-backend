@@ -127,6 +127,36 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
         profile[MEMORY_KEY]["active_project"] = dict(active_project)
     elif not project_changed and isinstance(raw.get("active_project"), dict):
         profile[MEMORY_KEY]["active_project"] = raw["active_project"]
+    # S6.B.3: retain explicit conversation decisions with their source text.
+    # Scope by onboarding run; do not infer completion or import another project.
+    project = profile.get("alex_business_project")
+    snapshot = profile.get("coach_v2")
+    context = snapshot.get("context") if isinstance(snapshot, dict) else None
+    scope = context.get("startedAtISO") if isinstance(context, dict) else None
+    if not commercial and not project_changed and scope and isinstance(project, dict) and isinstance(active_project, dict):
+        import re
+        previous = existing[-1] if existing else {}
+        same_offer = project.get("offerDescription") == active_project.get("offerDescription")
+        explicit_acceptance = re.match(
+            r"^(?:le |la |ce |cette |ton |ta )?(?:sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\\b.{0,100}\\b(?:me convient|est valid[eé]e?|est bon(?:ne)?|je valide)\\b",
+            user_text, re.IGNORECASE,
+        )
+        if same_offer and explicit_acceptance and previous.get("role") == "assistant":
+            memory = project.setdefault("business_memory_v4", {})
+            if isinstance(memory, dict):
+                records = memory.setdefault("deliverables", {})
+                if isinstance(records, dict):
+                    records[stored[-2]["id"]] = {
+                        "status": "accepted",
+                        "source": "explicit_conversation_acceptance",
+                        "project_scope": scope,
+                        "user_statement": user_text,
+                        "proposal_text": previous["content"],
+                        "proposal_message_id": previous["id"],
+                        "recorded_at": now,
+                    }
+                    revision = memory.get("revision", 0)
+                    memory["revision"] = (revision if type(revision) is int and revision >= 0 else 0) + 1
     cp.profile_json = json.dumps(profile, ensure_ascii=False)
     cp.updated_at = datetime.utcnow()
     db.add(cp)

@@ -423,6 +423,15 @@ def chat(
     progress = progress_context(db, user_id, exclude_recent=True) if payload.conversation_mode and not project_changed and not is_commercial else ""
     if progress:
         coach_context["alex_progress_evidence"] = progress
+    if payload.conversation_mode and not is_commercial and isinstance(form, dict):
+        from services.alex_conversation_service import consolidated_acquis
+        official = coach_context["alex_business_project"]
+        view = consolidated_acquis(official, form.get("startedAtISO"), memory)
+        # Do not expose unscoped raw records from previous projects to the model.
+        coach_context["alex_business_project"] = {k: v for k, v in official.items() if k != "business_memory_v4"}
+        coach_context["alex_business_project"]["business_memory_v4"] = view
+        # Keep the canonical project identity available to persistence below.
+
 
     # S4.9.C.2: preuves serveur, limitées au compte et à la mission active.
     if payload.conversation_mode and not is_commercial and isinstance(snapshot, dict):

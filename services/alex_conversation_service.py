@@ -138,7 +138,7 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
         previous = existing[-1] if existing else {}
         same_offer = project.get("offerDescription") == active_project.get("offerDescription")
         explicit_acceptance = re.match(
-            r"^(?:le |la |ce |cette |ton |ta )?(?:sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\\b.{0,100}\\b(?:me convient|est valid[eé]e?|est bon(?:ne)?|je valide)\\b",
+            r"^(?:le |la |ce |cette |ton |ta )?(?:sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?=\s|[,.!]|$)(?!\s+pas\b)",
             user_text, re.IGNORECASE,
         )
         if same_offer and explicit_acceptance and previous.get("role") == "assistant":

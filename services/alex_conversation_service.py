@@ -110,9 +110,10 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
 
     # Préparer la ligne, puis verrouiller la ligne existante avant read/modify/write.
     get_or_create(db, user_id)
-    cp = db.query(CoachProfile).filter(CoachProfile.user_id == int(user_id)).with_for_update().one()
+    cp = db.query(CoachProfile).filter(CoachProfile.user_id == int(user_id)).populate_existing().with_for_update().one()
     profile = _parse_json(cp.profile_json)
     existing = _valid_messages(profile)
+    # Refresh the locked row rather than relying on the session identity map.
     now = datetime.now(timezone.utc).isoformat()
     stored = (existing + [
         {"id": uuid4().hex, "role": "user", "content": user_text, "created_at": now},
@@ -120,6 +121,13 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
     ])[-MAX_MESSAGES:]
     raw = profile.get(MEMORY_KEY)
     raw = raw if isinstance(raw, dict) else {}
+    snapshot_now = profile.get("coach_v2")
+    context_now = snapshot_now.get("context") if isinstance(snapshot_now, dict) else None
+    scope_now = context_now.get("startedAtISO") if isinstance(context_now, dict) else None
+    if not commercial and isinstance(active_project, dict) and active_project.get("_conversation_project_scope") != scope_now:
+        # A response generated before a project switch must not enter the new project.
+        db.rollback()
+        return existing
     progress = update_progress(raw.get("progress"), user_text, assistant_text, project_changed=project_changed, commercial=commercial)
     boundary = stored[-2]["id"] if project_changed else raw.get("project_start_id")
     profile[MEMORY_KEY] = {"version": 1, "messages": stored, "progress": progress, "project_start_id": boundary}
@@ -133,9 +141,10 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
     snapshot = profile.get("coach_v2")
     context = snapshot.get("context") if isinstance(snapshot, dict) else None
     scope = context.get("startedAtISO") if isinstance(context, dict) else None
-    if not commercial and not project_changed and scope and isinstance(project, dict) and isinstance(active_project, dict):
+    if not commercial and not project_changed and scope and isinstance(project, dict) and isinstance(active_project, dict) and scope == active_project.get("_conversation_project_scope"):
         import re
-        previous = existing[-1] if existing else {}
+        previous_identity = raw.get("active_project")
+        previous = existing[-1] if existing and isinstance(previous_identity, dict) and previous_identity.get("_conversation_project_scope") == scope else {}
         same_offer = project.get("offerDescription") == active_project.get("offerDescription")
         explicit_acceptance = re.match(
             r"^(?:le |la |ce |cette |ton |ta )?(?:sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?=\s|[,.!]|$)(?!\s+pas\b)",

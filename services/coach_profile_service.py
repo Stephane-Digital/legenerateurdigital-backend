@@ -98,6 +98,25 @@ def normalize_business_project(value: Optional[Dict[str, Any]] = None) -> Dict[s
         "open_questions": {},
     }, memory)
 
+    # Derive a read-compatible view from the existing onboarding fields.
+    # These are declarations, not proof of completed work.
+    resources = merged.get("businessResourcesV3")
+    if isinstance(resources, dict):
+        view = merged["business_memory_v4"]
+        view["resources"] = _deep_merge(
+            view["resources"] if isinstance(view["resources"], dict) else {},
+            {key: resources[key] for key in ("emailAudience", "assets", "maturity", "modelDetails", "priceEUR") if key in resources},
+        )
+        view["entrepreneur"] = _deep_merge(
+            view["entrepreneur"] if isinstance(view["entrepreneur"], dict) else {},
+            {key: resources[key] for key in ("dailyMinutes", "monthlyTargetEUR", "blockers") if key in resources},
+        )
+    view = merged["business_memory_v4"]
+    view["customer"] = _deep_merge(
+        view["customer"] if isinstance(view["customer"], dict) else {},
+        {key: merged[key] for key in ("targetAudienceDescription", "problemSolved", "transformationPromise") if merged.get(key)},
+    )
+
     merged["updated_at"] = datetime.utcnow().isoformat()
     if not merged.get("created_at"):
         merged["created_at"] = merged["updated_at"]

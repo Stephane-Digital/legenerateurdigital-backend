@@ -82,6 +82,22 @@ def normalize_business_project(value: Optional[Dict[str, Any]] = None) -> Dict[s
     else:
         merged = base
 
+    # S6.B: additive memory schema; unknown facts stay unknown.
+    memory = merged.get("business_memory_v4")
+    if not isinstance(memory, dict):
+        memory = {}
+    merged["business_memory_v4"] = _deep_merge({
+        "schema_version": 1,
+        "entrepreneur": {},
+        "customer": {},
+        "resources": {},
+        "deliverables": {},
+        "decisions": {},
+        "mission_results": {},
+        "commercial_results": {},
+        "open_questions": {},
+    }, memory)
+
     merged["updated_at"] = datetime.utcnow().isoformat()
     if not merged.get("created_at"):
         merged["created_at"] = merged["updated_at"]
@@ -106,6 +122,13 @@ def patch_business_project(
         existing = {}
 
     next_project = normalize_business_project(_deep_merge(existing, patch or {}))
+    # Preserve a stable revision for future decision requests.
+    previous_memory = existing.get("business_memory_v4")
+    previous_revision = previous_memory.get("revision", 0) if isinstance(previous_memory, dict) else 0
+    if not isinstance(previous_revision, int) or isinstance(previous_revision, bool) or previous_revision < 0:
+        previous_revision = 0
+    next_project["business_memory_v4"]["revision"] = previous_revision + 1
+
     current["alex_business_project"] = next_project
 
     cp.profile_json = _safe_json_dumps(current)

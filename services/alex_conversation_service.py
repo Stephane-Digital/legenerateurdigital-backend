@@ -362,7 +362,7 @@ def recover_scoped_acquis(profile: Dict[str, Any]) -> int:
     for previous, current in zip(messages, messages[1:]):
         if previous["role"] != "assistant" or current["role"] != "user":
             continue
-        match = re.fullmatch(r"(?:le |la |ce |cette |ton |ta )?(sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?:[.!]|\s+(?:tu peux continuer|on peut continuer)[.!]?)?", current["content"].strip(), re.I)
+        match = re.fullmatch(r"(?:le |la |ce |cette |ton |ta )?(sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?:[.!]|\s*[,]?\s+(?:tu peux continuer|on peut continuer)[.!]?)?", current["content"].strip(), re.I)
         if not match:
             continue
         pending.append((current["id"], {"title": match.group(1), "status": "accepted",

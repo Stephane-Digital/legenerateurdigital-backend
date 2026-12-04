@@ -261,3 +261,66 @@ def progress_context(db: Session, user_id: int, *, exclude_recent: bool = False)
                 if pair:
                     records = [item for item in records if item != pair[0]]
     return json.dumps(records, ensure_ascii=False) if records else ""
+
+
+def consolidated_acquis(project: Dict[str, Any], scope: str | None, conversation: Any = None) -> Dict[str, Any]:
+    """Read-only scoped projection; preserve original evidence and conflicting statuses."""
+    import re
+    import unicodedata
+    if not scope:
+        return {}
+    memory = project.get("business_memory_v4")
+    memory = memory if isinstance(memory, dict) else {}
+    groups = {}
+    def add(kind, record):
+        if not isinstance(record, dict) or record.get("project_scope") != scope:
+            return
+        title = _text(record.get("title"), 180)
+        if not title:
+            match = re.match(r"^(?:le |la |ce |cette |ton |ta )?(sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\b", _text(record.get("user_statement"), 1500), re.I)
+            title = match.group(1) if match else ""
+        if not title:
+            return
+        key = unicodedata.normalize("NFKD", title.casefold())
+        key = "".join(c for c in key if not unicodedata.combining(c))
+        key = re.sub(r"[^a-z0-9]+", " ", key).strip()
+        if not key:
+            return
+        item = groups.setdefault((kind, key), {"kind": kind, "title": title, "observations": []})
+        observation = {"status": record.get("status"), "content": _text(record.get("content") or record.get("proposal_text"), 4000),
+                       "evidence": _text(record.get("evidence") or record.get("user_statement"), 600),
+                       "recorded_at": _text(record.get("recorded_at"), 40), "source": record.get("source"),
+                       "requires_confirmation": True}
+        if observation not in item["observations"]:
+            item["observations"].append(observation)
+    for kind in ("deliverables", "decisions", "open_questions"):
+        records = memory.get(kind)
+        if isinstance(records, dict):
+            for record in records.values():
+                add(kind, record)
+    # Recover only history whose stored identity and explicit boundary are known.
+    if isinstance(conversation, dict):
+        identity = conversation.get("active_project")
+        boundary = conversation.get("project_start_id")
+        if isinstance(identity, dict) and identity.get("_conversation_project_scope") == scope and identity.get("offerDescription") == project.get("offerDescription") and boundary:
+            messages = _valid_messages({MEMORY_KEY: conversation})
+            start = next((i for i, m in enumerate(messages) if m["id"] == boundary), None)
+            if start is not None:
+                messages = _without_commercial_pairs(messages[start:])
+                for previous, current in zip(messages, messages[1:]):
+                    if previous["role"] != "assistant" or current["role"] != "user":
+                        continue
+                    match = re.match(r"^(?:le |la |ce |cette |ton |ta )?(sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?=\s|[,.!]|$)(?!\s+pas\b)", current["content"], re.I)
+                    if match:
+                        add("deliverables", {"title": match.group(1), "project_scope": scope, "status": "accepted",
+                            "proposal_text": previous["content"], "user_statement": current["content"],
+                            "recorded_at": current["created_at"], "source": "recovered_conversation"})
+    items = list(groups.values())
+    for item in items:
+        observations = sorted(item["observations"], key=lambda o: o["recorded_at"], reverse=True)
+        item["observations"] = observations[:3]
+        statuses = sorted({str(o["status"]) for o in observations})
+        item["observed_statuses"] = statuses
+        item["needs_confirmation"] = True
+    items.sort(key=lambda item: item["observations"][0]["recorded_at"], reverse=True)
+    return {"project_scope": scope, "items": items[:12], "note": "Observations non vérifiées. Confirmer les contradictions et ne pas déduire la finalisation du produit."}

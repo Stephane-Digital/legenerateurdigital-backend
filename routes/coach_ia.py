@@ -625,3 +625,60 @@ def live_strategist(
     }
     return result
 
+
+
+@router.post("/strategic-decision")
+def strategic_decision(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """S6.C.1: explicit, quota-controlled preview; never changes the active mission."""
+    import json
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json, consolidated_acquis
+    from services.ai.coach_ai import generate_strategic_decision
+
+    uid = _current_user_id(current_user)
+
+    def obj(value):
+        return value if isinstance(value, dict) else {}
+
+    def load_context():
+        cp = db.query(CoachProfile).filter(CoachProfile.user_id == uid).populate_existing().one_or_none()
+        profile = _parse_json(cp.profile_json) if cp is not None else {}
+        project = obj(profile.get("alex_business_project"))
+        form = obj(obj(profile.get("coach_v2")).get("context"))
+        scope = form.get("startedAtISO")
+        if not scope or not project.get("offerDescription") or project.get("offerDescription") != form.get("offerDescription"):
+            raise HTTPException(status_code=409, detail="Projet actif non concordant")
+        official = dict(project)
+        official["_conversation_project_scope"] = scope
+        view = consolidated_acquis(official, scope, obj(profile.get("alex_conversation_v1")))
+        fields = ("offerDescription", "targetAudienceDescription", "businessModel", "customObjective",
+                  "businessGoal", "timePerDay", "mainBlocker", "primaryChannel", "revenueGoalMonthly")
+        context = {"project": {k: form[k] for k in fields if k in form},
+                   "resources": obj(project.get("businessResourcesV3")),
+                   "acquis": view}
+        # Bound each observation while retaining valid JSON and explicit evidence.
+        for item in view.get("items", []):
+            for observation in item.get("observations", []):
+                observation["content"] = str(observation.get("content") or "")[:900]
+        encoded = json.dumps(context, ensure_ascii=False, sort_keys=True)
+        if len(encoded) > 24000:
+            raise HTTPException(status_code=422, detail="Contexte stratégique trop volumineux")
+        return scope, encoded, context
+
+    scope, fingerprint, context = load_context()
+    q = get_or_create_quota(db, uid, feature="global")
+    reserved_tokens = max(1800, _estimate_tokens(fingerprint) + 2400)
+    if _quota_snapshot(q)["remaining"] < reserved_tokens:
+        raise HTTPException(status_code=402, detail="Quota IA insuffisant")
+    reserved = update_quota(db, uid, reserved_tokens, feature="global")
+    if reserved is None:
+        raise HTTPException(status_code=402, detail="Quota IA atteint")
+    result = generate_strategic_decision(context)
+    # Reject stale recommendations after a project or evidence change during generation.
+    new_scope, new_fingerprint, _ = load_context()
+    if new_scope != scope or new_fingerprint != fingerprint:
+        return {"success": False, "error": "strategic_context_changed", "tokens_consumed": reserved_tokens}
+    result["project_scope"] = scope
+    result["tokens_consumed"] = reserved_tokens
+    result["quota"] = _quota_snapshot(reserved)
+    return result

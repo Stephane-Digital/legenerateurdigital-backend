@@ -223,3 +223,48 @@ def patch_my_profile(payload: CoachProfileUpdateIn, db: Session = Depends(get_db
 
     out_profile = read_profile(db, user_id)
     return CoachProfileOut(user_id=user_id, profile=out_profile, intent=cp.intent, level=cp.level, time_per_day=cp.time_per_day)
+
+
+@router.get("/business-memory-diagnostic")
+def get_my_business_memory_diagnostic(db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """S6.B.6 TER: authenticated, read-only diagnostic; no AI or profile creation."""
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json, _valid_messages, consolidated_acquis
+    from fastapi.responses import JSONResponse
+    cp = db.query(CoachProfile).filter(CoachProfile.user_id == _user_id_from_user(user)).one_or_none()
+    profile = _parse_json(cp.profile_json) if cp is not None else {}
+    def obj(value):
+        return value if isinstance(value, dict) else {}
+    project = obj(profile.get("alex_business_project"))
+    form = obj(obj(profile.get("coach_v2")).get("context"))
+    conversation = obj(profile.get("alex_conversation_v1"))
+    identity = obj(conversation.get("active_project"))
+    scope = form.get("startedAtISO")
+    official = dict(project)
+    for key in ("offerDescription", "targetAudienceDescription", "businessModel", "customObjective", "businessGoal", "timePerDay"):
+        if form.get(key) is not None:
+            official[key] = form[key]
+    official["_conversation_project_scope"] = scope
+    messages = _valid_messages(profile)
+    boundary = conversation.get("project_start_id")
+    memory = obj(project.get("business_memory_v4"))
+    counts = {}
+    for kind in ("deliverables", "decisions", "open_questions"):
+        records = list(obj(memory.get(kind)).values())
+        counts[kind] = {"total": len(records), "matching_scope": sum(1 for r in records if isinstance(r, dict) and scope and r.get("project_scope") == scope)}
+    view = consolidated_acquis(official, scope, conversation)
+    return JSONResponse(headers={"Cache-Control": "no-store"}, content={
+        "profile_exists": cp is not None,
+        "scope_present": bool(scope),
+        "identity_present": bool(identity),
+        "identity_matches": {key: identity.get(key) == official.get(key) for key in ("_conversation_project_scope", "offerDescription", "businessModel", "customObjective")},
+        "stored_offer_matches_effective": project.get("offerDescription") == official.get("offerDescription"),
+        "history": {"count": len(messages), "boundary_present": bool(boundary), "boundary_retained": bool(boundary and any(m["id"] == boundary for m in messages)),
+                    "user_messages": sum(m["role"] == "user" for m in messages),
+                    "explicit_outline_acceptance_present": any(m["role"] == "user" and "sommaire me convient" in m["content"].casefold() for m in messages)},
+        "memory_revision": memory.get("revision"),
+        "record_counts": counts,
+        "consolidated_count": len(view.get("items", [])),
+        "consolidated_items": [{"kind": item["kind"], "title": item["title"], "statuses": item["observed_statuses"]} for item in view.get("items", [])],
+        "note": "Read-only projection; does not prove OpenAI received the context."
+    })

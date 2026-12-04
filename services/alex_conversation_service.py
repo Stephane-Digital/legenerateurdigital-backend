@@ -115,6 +115,8 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
     existing = _valid_messages(profile)
     # Refresh the locked row rather than relying on the session identity map.
     now = datetime.now(timezone.utc).isoformat()
+    # Recover before the bounded history evicts its oldest exchange.
+    recover_scoped_acquis(profile)
     stored = (existing + [
         {"id": uuid4().hex, "role": "user", "content": user_text, "created_at": now},
         {"id": uuid4().hex, "role": "assistant", "content": assistant_text, "created_at": now},
@@ -333,3 +335,56 @@ def consolidated_acquis(project: Dict[str, Any], scope: str | None, conversation
         item["needs_confirmation"] = True
     items.sort(key=lambda item: item["observations"][0]["recorded_at"], reverse=True)
     return {"project_scope": scope, "items": items[:12], "note": "Observations non vérifiées. Confirmer les contradictions et ne pas déduire la finalisation du produit."}
+
+
+def recover_scoped_acquis(profile: Dict[str, Any]) -> int:
+    """Persist explicit historical acceptances only within a proven project boundary."""
+    import re
+    project = profile.get("alex_business_project")
+    snapshot = profile.get("coach_v2")
+    context = snapshot.get("context") if isinstance(snapshot, dict) else None
+    raw = profile.get(MEMORY_KEY)
+    if not all(isinstance(v, dict) for v in (project, context, raw)):
+        return 0
+    scope = context.get("startedAtISO")
+    identity = raw.get("active_project")
+    if not scope or not isinstance(identity, dict) or identity.get("_conversation_project_scope") != scope:
+        return 0
+    if identity.get("offerDescription") != context.get("offerDescription") or project.get("offerDescription") != identity.get("offerDescription"):
+        return 0
+    messages = _valid_messages(profile)
+    boundary = raw.get("project_start_id")
+    start = next((i for i, m in enumerate(messages) if boundary and m["id"] == boundary), None)
+    if start is None:
+        return 0
+    messages = _without_commercial_pairs(messages[start:])
+    pending = []
+    for previous, current in zip(messages, messages[1:]):
+        if previous["role"] != "assistant" or current["role"] != "user":
+            continue
+        match = re.fullmatch(r"(?:le |la |ce |cette |ton |ta )?(sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?:[.!]|\s+(?:tu peux continuer|on peut continuer)[.!]?)?", current["content"].strip(), re.I)
+        if not match:
+            continue
+        pending.append((current["id"], {"title": match.group(1), "status": "accepted",
+            "source": "recovered_conversation", "project_scope": scope,
+            "user_statement": current["content"], "proposal_text": previous["content"],
+            "proposal_message_id": previous["id"], "source_message_id": current["id"],
+            "recorded_at": current["created_at"], "requires_confirmation": True}))
+    if not pending:
+        return 0
+    memory = project.setdefault("business_memory_v4", {})
+    if not isinstance(memory, dict):
+        return 0
+    records = memory.setdefault("deliverables", {})
+    if not isinstance(records, dict):
+        return 0
+    count = 0
+    for key, record in pending:
+        if key in records or any(isinstance(v, dict) and v.get("source_message_id") == key for v in records.values()):
+            continue
+        records[key] = record
+        count += 1
+    if count:
+        revision = memory.get("revision")
+        memory["revision"] = (revision if type(revision) is int and revision >= 0 else 0) + 1
+    return count

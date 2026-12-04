@@ -192,6 +192,15 @@ def write_profile_replace(
     next_profile = dict(profile or {})
     if "alex_conversation_v1" in current:
         next_profile["alex_conversation_v1"] = current["alex_conversation_v1"]
+    # A legacy full-profile write must not erase the V4 memory.
+    old_project = current.get("alex_business_project")
+    new_project = next_profile.get("alex_business_project")
+    if isinstance(old_project, dict) and isinstance(old_project.get("business_memory_v4"), dict):
+        if not isinstance(new_project, dict):
+            next_profile["alex_business_project"] = old_project
+        elif "business_memory_v4" not in new_project:
+            next_profile["alex_business_project"] = _deep_merge(old_project, new_project)
+
     cp.profile_json = _safe_json_dumps(next_profile)
 
     if intent is not None:

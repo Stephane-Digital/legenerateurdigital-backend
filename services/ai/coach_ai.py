@@ -731,6 +731,12 @@ diagnostic, priority, rationale, expectedResult, module, confirmationQuestion.
 Les cinq premières valeurs sont des chaînes non vides. module appartient à
 coach, lead_engine, emailing, editor, strategist, planner.
 confirmationQuestion est une chaîne vide si aucun prérequis bloquant n'est inconnu.
+Ajoute une clé mission : null si confirmationQuestion est non vide, sinon un objet avec
+title (titre court), objective (objectif opérationnel), durationMinutes (entier positif),
+actions (liste de 2 à 5 étapes concrètes), validationCriteria (liste de 1 à 4 critères observables),
+brief (texte de préparation du module, sans inventer de données).
+Respecte le budget mission_budget_minutes fourni dans le contexte. Réduis le périmètre si nécessaire.
+Le livrable doit correspondre à expectedResult et au module choisi. Ne déclare aucune action réalisée.
 Si une confirmation est nécessaire, module doit être coach et priority doit décrire la vérification,
 pas l'exécution prématurée. Français naturel, concret, sans jargon inutile."""
 
@@ -793,8 +799,32 @@ def generate_strategic_decision(context: Dict[str, Any]) -> Dict[str, Any]:
         if decision["confirmationQuestion"] and decision["module"] != "coach":
             raise ValueError("confirmation requires coach")
         decision["module"] = _strategic_module_for_deliverable(decision)
+        mission = None
+        if not decision["confirmationQuestion"]:
+            raw = data.get("mission")
+            if not isinstance(raw, dict):
+                raise ValueError("missing mission")
+            mission = {}
+            for key, limit in (("title", 180), ("objective", 1000), ("brief", 1800)):
+                value = raw.get(key)
+                if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                    raise ValueError("invalid mission text")
+                mission[key] = value.strip()
+            for key, minimum, maximum in (("actions", 2, 5), ("validationCriteria", 1, 4)):
+                values = raw.get(key)
+                if not isinstance(values, list) or not minimum <= len(values) <= maximum:
+                    raise ValueError("invalid mission list")
+                if any(not isinstance(v, str) or not v.strip() or len(v) > 400 for v in values):
+                    raise ValueError("invalid mission item")
+                mission[key] = [v.strip() for v in values]
+            duration = raw.get("durationMinutes")
+            budget = context.get("mission_budget_minutes", 30)
+            if type(duration) is not int or not 1 <= duration <= budget:
+                raise ValueError("invalid mission duration")
+            mission.update(durationMinutes=duration, module=decision["module"],
+                           expectedResult=decision["expectedResult"], status="proposed")
         return {"success": True, "source": "openai", "decision": decision,
-                "usage": _extract_usage(getattr(response, "usage", None))}
+                "mission": mission, "usage": _extract_usage(getattr(response, "usage", None))}
     except Exception:
         logging.getLogger(__name__).warning("S6.C.1 strategic decision unavailable")
         return {"success": False, "error": "strategic_decision_unavailable"}

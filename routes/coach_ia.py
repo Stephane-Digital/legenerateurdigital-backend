@@ -537,7 +537,7 @@ def chat(
     saved_messages = None
     if payload.conversation_mode and reply and isinstance(result, dict) and result.get("source") in ("openai", "lgd_commercial_reference", "lgd_local_consultation"):
         try:
-            saved_messages = append_exchange(db, user_id, payload.message, reply, project_changed=project_changed, commercial=is_commercial, active_project=coach_context["alex_business_project"] if not is_commercial else None)
+            saved_messages = append_exchange(db, user_id, payload.message, reply, project_changed=project_changed, commercial=is_commercial, active_project=coach_context["alex_business_project"] if not is_commercial else None, memory_candidates=result.get("memory_candidates") if result.get("source") == "openai" else None)
             memory_saved = True
         except Exception:
             db.rollback()

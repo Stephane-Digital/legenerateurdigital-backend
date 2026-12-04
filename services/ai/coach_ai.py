@@ -713,7 +713,19 @@ Par exemple, si un produit reste à rédiger et son plan est accepté, propose d
 précise du produit avec le coach, pas de vérifier à nouveau si le produit est terminé.
 Si le produit est déclaré prêt mais que sa mise en vente n'est pas établie, propose de préparer
 ou contrôler les éléments de vente sans prétendre qu'ils existent ni lancer une campagne.
-Choisis le module adapté, sans imposer l'éditeur de contenu. Aucun résultat financier garanti.
+Choisis le module selon le livrable immédiat, et non selon le canal futur ou le modèle économique.
+Catalogue des capacités disponibles :
+- coach : rédaction longue (ebook, chapitre, introduction, formation), réflexion, structuration du produit, stratégie de commercialisation, accompagnement et vérification.
+- lead_engine : construction ou optimisation de page de vente, page de capture, tunnel et lead magnet.
+- emailing : rédaction de séquences et campagnes email, relances et newsletters.
+- editor : création de publications sociales, visuels et carrousels uniquement ; jamais rédaction du produit ebook ou formation.
+- strategist : analyse de marché, concurrence, niches et recherche stratégique.
+- planner : organisation et planification de publications ; ne prétends pas publier automatiquement.
+Identifie d'abord le type du livrable immédiat, puis sélectionne le module correspondant.
+Une rédaction de chapitre d'ebook avec Alex exige coach, même si le produit sera ensuite promu sur les réseaux.
+Une page de vente pour un ebook exige lead_engine, pas coach ou editor.
+Une publication pour promouvoir un ebook exige editor, pas coach.
+Ne recommande pas une campagne avant les prérequis nécessaires. Aucun résultat financier garanti.
 Réponds uniquement en JSON avec les clés suivantes:
 diagnostic, priority, rationale, expectedResult, module, confirmationQuestion.
 Les cinq premières valeurs sont des chaînes non vides. module appartient à
@@ -721,6 +733,27 @@ coach, lead_engine, emailing, editor, strategist, planner.
 confirmationQuestion est une chaîne vide si aucun prérequis bloquant n'est inconnu.
 Si une confirmation est nécessaire, module doit être coach et priority doit décrire la vérification,
 pas l'exécution prématurée. Français naturel, concret, sans jargon inutile."""
+
+
+def _strategic_module_for_deliverable(decision: Dict[str, Any]) -> str:
+    """Narrow guard for explicit long-form product writing, not a mission scheduler."""
+    import re
+    import unicodedata
+    def normalized(value):
+        return "".join(c for c in unicodedata.normalize("NFKD", value.casefold())
+                       if not unicodedata.combining(c))
+    priority = normalized(decision["priority"])
+    result = normalized(decision["expectedResult"])
+    if decision["confirmationQuestion"]:
+        return decision["module"]
+    # Do not mistake promotional assets mentioning an ebook for the ebook itself.
+    promotional = r"\b(?:post|reel|carrousel|publication|visuel|email|newsletter|campagne|page de vente|page de capture|lead magnet|tunnel)\b"
+    writing = r"\b(?:rediger|ecrire|reviser|finaliser|redaction|ecriture|relecture)\b"
+    product = r"\b(?:chapitre|sous.chapitre|introduction|manuscrit|ebook|e-book|livre numerique)\b"
+    if (re.search(writing, priority) and re.search(product, priority + " " + result)
+            and not re.search(promotional, priority + " " + result)):
+        return "coach"
+    return decision["module"]
 
 
 def generate_strategic_decision(context: Dict[str, Any]) -> Dict[str, Any]:
@@ -759,6 +792,7 @@ def generate_strategic_decision(context: Dict[str, Any]) -> Dict[str, Any]:
                     "usage": _extract_usage(getattr(response, "usage", None))}
         if decision["confirmationQuestion"] and decision["module"] != "coach":
             raise ValueError("confirmation requires coach")
+        decision["module"] = _strategic_module_for_deliverable(decision)
         return {"success": True, "source": "openai", "decision": decision,
                 "usage": _extract_usage(getattr(response, "usage", None))}
     except Exception:

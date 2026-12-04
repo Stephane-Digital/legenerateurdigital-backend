@@ -130,6 +130,8 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
         # A response generated before a project switch must not enter the new project.
         db.rollback()
         return existing
+    # Commercial reference exchanges must never move a business boundary.
+    project_changed = bool(project_changed and not commercial)
     progress = update_progress(raw.get("progress"), user_text, assistant_text, project_changed=project_changed, commercial=commercial)
     boundary = stored[-2]["id"] if project_changed else raw.get("project_start_id")
     profile[MEMORY_KEY] = {"version": 1, "messages": stored, "progress": progress, "project_start_id": boundary}
@@ -367,6 +369,16 @@ def recover_scoped_acquis(profile: Dict[str, Any], trace: Dict[str, Any] | None 
     if start is None:
         trace['stage'] = 'boundary_missing'
         return 0
+    # Legacy messages before the boundary are not automatically attributable.
+    # Expose only acceptance metadata, never their text, for a targeted review.
+    trace['legacy_acceptance_candidates'] = []
+    for index in range(1, start):
+        previous, current = messages[index - 1], messages[index]
+        if previous['role'] != 'assistant' or current['role'] != 'user':
+            continue
+        match = re.fullmatch(r'(?:le |la |ce |cette |ton |ta )?(sommaire|plan|promesse|introduction|avatar|texte|chapitre|proposition)\s+(?:me convient|est valid[eé]e?|est bon(?:ne)?)(?:[.!]|\s*[,]?\s+(?:tu peux continuer|on peut continuer)[.!]?)?', current['content'].strip(), re.I)
+        if match:
+            trace['legacy_acceptance_candidates'].append({'index': index, 'title': match.group(1), 'source_message_id': current['id'], 'proposal_message_id': previous['id'], 'requires_project_confirmation': True})
     trace['scoped_count'] = len(messages[start:])
     messages = _without_commercial_pairs(messages[start:])
     trace['filtered_count'] = len(messages)

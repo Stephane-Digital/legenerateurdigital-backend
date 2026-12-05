@@ -155,6 +155,53 @@ def patch_my_business_project(payload: CoachBusinessProjectPatchIn, db: Session 
     }
 
 
+class BusinessPilotUpdate(BaseModel):
+    scope: str = Field(min_length=1, max_length=100)
+    revision: int = Field(ge=0)
+    dailyMinutes: int = Field(ge=1, le=1440)
+    monthlyTargetEUR: Optional[float] = Field(default=None, ge=0, le=100000000)
+    priceEUR: Optional[float] = Field(default=None, ge=0, le=100000000)
+    maturity: str = Field(max_length=100)
+    modelDetails: str = Field(max_length=2000)
+    emailCount: Optional[int] = Field(default=None, ge=0, le=100000000)
+    emailPermission: str = Field(max_length=100)
+    assets: list[str] = Field(max_length=20)
+    blockers: list[str] = Field(max_length=20)
+
+
+@router.patch("/business-project/pilot")
+def update_business_pilot(payload: BusinessPilotUpdate, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    from models.coach_profile_model import CoachProfile
+    from services.coach_profile_service import normalize_business_project, _safe_json_loads
+    from datetime import datetime
+    import json
+    uid = _user_id_from_user(user)
+    cp = db.query(CoachProfile).filter(CoachProfile.user_id == uid).populate_existing().with_for_update().one_or_none()
+    profile = _safe_json_loads(cp.profile_json) if cp else {}
+    project = profile.get("alex_business_project") or {}
+    form = (profile.get("coach_v2") or {}).get("context") or {}
+    memory = project.get("business_memory_v4") or {}
+    if not cp or form.get("startedAtISO") != payload.scope or not project.get("offerDescription") or project.get("offerDescription") != form.get("offerDescription") or memory.get("revision", 0) != payload.revision:
+        raise HTTPException(409, "Projet modifié ou non concordant")
+    mission = profile.get("alex_dynamic_mission_v1") or {}
+    if mission.get("status") == "active":
+        raise HTTPException(409, "Termine la mission active avant de modifier les paramètres")
+    resources = dict(project.get("businessResourcesV3") or {})
+    email = dict(resources.get("emailAudience") or {})
+    if payload.emailCount is not None:
+        email.update(hasList=payload.emailCount > 0, contactCount=payload.emailCount, marketingPermission=payload.emailPermission if payload.emailCount else "", sources=email.get("sources", []) if payload.emailCount else [])
+    resources.update(dailyMinutes=payload.dailyMinutes, monthlyTargetEUR=payload.monthlyTargetEUR, priceEUR=payload.priceEUR, maturity=payload.maturity, modelDetails=payload.modelDetails, emailAudience=email, assets=payload.assets, blockers=payload.blockers)
+    if any(len(x) > 200 for x in payload.assets + payload.blockers):
+        raise HTTPException(422, "Paramètre trop long")
+    project = normalize_business_project({**project, "businessResourcesV3": resources})
+    project["business_memory_v4"]["revision"] = payload.revision + 1
+    profile["alex_business_project"] = project
+    cp.profile_json = json.dumps(profile, ensure_ascii=False, allow_nan=False)
+    cp.updated_at = datetime.utcnow()
+    db.commit()
+    return {"alex_business_project": project}
+
+
 @router.get("", response_model=CoachProfileOut)
 def get_my_profile(db: Session = Depends(get_db), user=Depends(get_current_user)):  # type: ignore
     if get_current_user is None:

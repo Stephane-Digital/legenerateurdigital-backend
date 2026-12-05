@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 class ChatIn(BaseModel):
     message: str = Field(..., min_length=1, max_length=8000)
     conversation_mode: bool = False  # S3.B : opt-in, les appels historiques restent inchangés.
+    strategic_mission_id: Optional[str] = Field(default=None, max_length=200)
 
 
 class LiveStrategistIn(BaseModel):
@@ -374,7 +375,7 @@ def chat(
     """
     user_id = _current_user_id(current_user)
     resume_deliverable = payload.message.startswith("FormAction 360° — ") and "\n\n--- Livrable enregistré ---\n" in payload.message
-    conversation_limit = 8000 if resume_deliverable else MAX_USER_CHARS
+    conversation_limit = 8000 if resume_deliverable or payload.strategic_mission_id else MAX_USER_CHARS
     if payload.conversation_mode and len(payload.message.strip()) > conversation_limit:
         raise HTTPException(status_code=422, detail="Message de conversation trop long")
 
@@ -392,6 +393,13 @@ def chat(
     memory = profile_context.pop("alex_conversation_v1", None)
     snapshot = profile_context.get("coach_v2")
     form = snapshot.get("context") if isinstance(snapshot, dict) else None
+    if payload.strategic_mission_id:
+        mission = profile_context.get("alex_dynamic_mission_v1")
+        if (not payload.conversation_mode or not isinstance(mission, dict) or not isinstance(form, dict)
+                or mission.get("id") != payload.strategic_mission_id or mission.get("status") != "active"
+                or mission.get("module") != "coach" or not form.get("startedAtISO")
+                or mission.get("project_scope") != form.get("startedAtISO")):
+            raise HTTPException(status_code=409, detail="Mission stratégique active non concordante")
     if payload.conversation_mode and isinstance(snapshot, dict) and isinstance(snapshot.get("today"), dict):
         # Normalize the read-only chat view, never mutate the stored progression.
         active = dict(snapshot["today"])

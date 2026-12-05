@@ -828,11 +828,38 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
         if (not isinstance(criteria, list) or not 1 <= len(criteria) <= 4
                 or any(not isinstance(c, str) or not c.strip() or len(c) > 400 for c in criteria)):
             raise HTTPException(status_code=409, detail="Critères de mission invalides")
-        return active, json.dumps(active, ensure_ascii=False, sort_keys=True)
+        # Only accepted, explicitly scoped Business records are comparative evidence.
+        memory = project.get("business_memory_v4") or {}
+        records = memory.get("deliverables") or {}
+        candidates = []
+        if isinstance(records, dict):
+            for key, record in records.items():
+                if (not isinstance(record, dict) or record.get("project_scope") != scope
+                        or record.get("status") != "accepted" or record.get("requires_confirmation")
+                        or record.get("mission_id") == payload.mission_id):
+                    continue
+                content = record.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                candidates.append((str(key), record))
+        candidates.sort(key=lambda item: str(item[1].get("recorded_at") or ""), reverse=True)
+        references = []
+        remaining = 16000
+        for key, record in candidates[:4]:
+            if remaining <= 0:
+                break
+            content = record["content"]
+            excerpt = content[:remaining]
+            references.append({"key": key, "title": str(record.get("title") or "")[:400],
+                               "status": "accepted", "content": excerpt,
+                               "truncated": len(excerpt) < len(content)})
+            remaining -= len(excerpt)
+        return active, json.dumps(active, ensure_ascii=False, sort_keys=True), references
 
-    mission, fingerprint = load_active()
+    mission, fingerprint, references = load_active()
+    reference_snapshot = json.dumps(references, ensure_ascii=False, sort_keys=True)
     # Reserve using the existing canonical global + daily quota mechanism.
-    reserved_tokens = max(1800, _estimate_tokens(fingerprint + deliverable) + 2400)
+    reserved_tokens = max(1800, _estimate_tokens(fingerprint + deliverable + reference_snapshot) + 2400)
     q = get_or_create_quota(db, uid, feature="global")
     if _quota_snapshot(q)["remaining"] < reserved_tokens:
         db.rollback()
@@ -843,9 +870,11 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
         raise HTTPException(status_code=402, detail="Quota IA atteint")
     quota = _quota_snapshot(reserved)
     db.rollback()
-    result = review_dynamic_mission(mission, deliverable)
+    result = review_dynamic_mission(mission, deliverable, references)
     try:
-        _, current_fingerprint = load_active()
+        _, current_fingerprint, current_references = load_active()
+        if json.dumps(current_references, ensure_ascii=False, sort_keys=True) != reference_snapshot:
+            current_fingerprint = None
     except HTTPException:
         current_fingerprint = None
     if current_fingerprint != fingerprint:

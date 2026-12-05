@@ -291,6 +291,10 @@ def coach_output_limit(message: str, mode: str = "action") -> int:
     if mode != "conversation":
         return 900
     msg = "".join(c for c in unicodedata.normalize("NFKD", message.lower()) if not unicodedata.combining(c))
+    # S6.C.9.4 TER: explicit mission deliverable instructions use the long-form budget.
+    # The route reserves quota through this same helper before generation.
+    if "produis uniquement le livrable demande" in msg and "pret a etre integre au projet" in msg:
+        return 4000
     if any(term in msg for term in ("redige", "redaction", "chapitre", "introduction", "integralement", "texte complet", "ebook complet", "e-book complet", "strategie complete")):
         return 4000
     if any(term in msg for term in ("plan detaille", "sommaire", "etape par etape", "plan complet", "precisement", "en detail", "guide-moi", "guide moi", "debutant")):

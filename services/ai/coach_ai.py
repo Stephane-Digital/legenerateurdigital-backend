@@ -839,6 +839,8 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
     api_key = os.getenv("OPENAI_API_KEY") or os.getenv("OPENAI_KEY") or ""
     if not api_key:
         return {"success": False, "error": "mission_review_unavailable"}
+    stage = "request"
+    finish_reason = None
     try:
         from openai import OpenAI
         criteria = mission["validationCriteria"]
@@ -864,10 +866,14 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
             max_completion_tokens=1200,
             response_format={"type": "json_object"},
         )
+        stage = "completion"
         choice = response.choices[0]
-        if choice.finish_reason != "stop":
+        finish_reason = choice.finish_reason
+        if finish_reason != "stop":
             raise ValueError("incomplete review")
+        stage = "json_decode"
         data = json.loads(choice.message.content or "")
+        stage = "schema_validation"
         checks = data["checks"]
         summary = data["summary"]
         if not isinstance(checks, list) or len(checks) != len(criteria):
@@ -885,6 +891,10 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
         return {"success": True, "source": "openai", "checks": normalized,
                 "summary": summary.strip(), "eligible": all(c["status"] == "met" for c in normalized),
                 "usage": _extract_usage(getattr(response, "usage", None))}
-    except Exception:
-        logging.getLogger(__name__).warning("S6.C.7 mission review unavailable")
+    except Exception as exc:
+        # Never log submitted content, references, credentials or provider error bodies.
+        logging.getLogger(__name__).warning(
+            "S6.C.7 mission review unavailable stage=%s exception=%s finish=%s http_status=%s",
+            stage, type(exc).__name__, finish_reason, getattr(exc, "status_code", None),
+        )
         return {"success": False, "error": "mission_review_unavailable"}

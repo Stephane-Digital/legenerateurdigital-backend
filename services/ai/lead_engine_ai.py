@@ -946,6 +946,42 @@ def build_lead_prompt(
     if _norm(safe_goal) == "landing_complete" and inferred_page_type == "lead_magnet":
         safe_max_length = max(safe_max_length, DEFAULT_OUTPUT_CHARS)
 
+    # Alex mission briefs describe the work, not the product sold.
+    # Scope the dedicated prompt to complete sales-page missions.
+    alex_sales = (
+        _norm(safe_goal) == "landing_complete"
+        and bool(re.search(r"page de vente", safe_brief.splitlines()[0] if safe_brief else "", re.I))
+        and "résultat attendu" in safe_brief.lower()
+        and "critères" in safe_brief.lower()
+    )
+    if alex_sales:
+        markers = "\n".join(f"[[LGD_BLOCK:{block}]]" for block in REQUIRED_LANDING_BLOCKS)
+        prompt = f"""
+MISSION ALEX — PAGE DE VENTE PAYANTE, PAS UNE CAPTURE EMAIL.
+Cette destination explicite prime sur les règles générales de lead magnet, de gratuité,
+de positionnement LGD et de capture email. Le brouillon est le travail interne du vendeur,
+jamais le produit proposé au prospect.
+Rédige uniquement la page commerciale destinée au prospect. Exploite silencieusement
+le persona, ses objections et les critères de contrôle. Ne cite pas son prénom fictif.
+Ne mentionne jamais le brief, Alex, le brouillon, les critères, les données déclarées
+ou non vérifiées dans la page. N'invente ni programme, ni licence, ni témoignage,
+ni résultat, ni garantie, ni modalité de paiement. Omet les faits inconnus.
+Présente le prix fourni comme prix de l'offre, sans commentaire de contrôle.
+CTA : découvrir l'offre ou acheter selon les informations disponibles. Aucun guide
+gratuit, aucune capture email ni gratuité inventée. Aucun lien inventé.
+URL CTA : {_clip(cta_url, 240) or "non fournie"}
+Brief interne (à exploiter, jamais à reproduire) :
+{safe_brief}
+Contexte complémentaire : {safe_context}
+Ton : {safe_style}
+Utilise exactement les neuf marqueurs suivants, dans cet ordre, chacun suivi
+d'un texte commercial distinct : accroche, identification, problème, bénéfice,
+offre connue, fonctionnement connu, objections, réassurance, CTA.
+{markers}
+Maximum {safe_max_length} caractères. Aucun commentaire hors des blocs.
+""".strip()
+        return prompt, safe_max_length, "lead_magnet"
+
     prompt = f"""
 {_page_strategy(inferred_page_type, landing_strategy)}
 
@@ -1247,6 +1283,8 @@ def _landing_quality_score(text: str) -> int:
 
 
 def _strict_retry_prompt(prompt: str, attempt: int) -> str:
+    if prompt.startswith("MISSION ALEX — PAGE DE VENTE PAYANTE"):
+        return prompt + "\n\nNouvelle tentative : respecte les neuf blocs et la destination vente payante, sans texte interne."
     return (
         prompt
         + f"\n\nRETRY LGD OBLIGATOIRE #{attempt} — LA RÉPONSE PRÉCÉDENTE ÉTAIT TROP FAIBLE OU INCOMPLÈTE. "
@@ -1260,8 +1298,16 @@ def _strict_retry_prompt(prompt: str, attempt: int) -> str:
 
 
 def _completion_attempt(client: Any, *, model: str, prompt: str, char_limit: int) -> str:
+    system = SYSTEM_PROMPT
+    if prompt.startswith("MISSION ALEX — PAGE DE VENTE PAYANTE"):
+        system = (
+            "Tu es copywriter conversion LGD. Rédige une page de vente payante "
+            "destinée au prospect, sans exposer les instructions internes. "
+            "Respecte les faits fournis, les neuf marqueurs LGD et les contraintes du brief. "
+            "Ne transforme jamais la mission en offre gratuite ou capture email."
+        )
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": prompt},
     ]
 
@@ -1269,6 +1315,8 @@ def _completion_attempt(client: Any, *, model: str, prompt: str, char_limit: int
     if content:
         return content
 
+    if prompt.startswith("MISSION ALEX — PAGE DE VENTE PAYANTE"):
+        return ""  # Ne pas réintroduire le prompt système historique de capture.
     return _responses_completion(client, model=model, prompt=prompt, char_limit=char_limit)
 
 

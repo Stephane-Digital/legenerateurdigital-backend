@@ -866,25 +866,39 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
 
     mission, fingerprint, references = load_active()
     reference_snapshot = json.dumps(references, ensure_ascii=False, sort_keys=True)
-    # Keep the existing pre-call reservation until a concurrency-safe settlement
-    # mechanism is available. Record measured usage without exposing submitted text.
-    reserved_tokens = max(1800, _estimate_tokens(fingerprint + deliverable + reference_snapshot) + 2400)
+    # Reviews are internal quality checks, not user token consumption.
+    # Atomic PostgreSQL counter: shared across workers, committed before provider call.
+    from sqlalchemy import text
+    from services.user_entitlements import get_base_plan, get_effective_plan
     q = get_or_create_quota(db, uid, feature="global")
-    if _quota_snapshot(q)["remaining"] < reserved_tokens:
+    quota = _quota_snapshot(q)
+    base = get_base_plan(db, user_id=uid, fallback=quota["plan"])
+    effective, _ = get_effective_plan(db, user_id=uid, base_plan=base)
+    if base == "canceled" or effective not in {"azur", "essentiel", "pro", "ultime"}:
         db.rollback()
-        raise HTTPException(status_code=402, detail="Quota IA insuffisant")
-    reserved = update_quota(db, uid, reserved_tokens, feature="global")
-    if reserved is None:
+        raise HTTPException(status_code=402, detail="Abonnement IA inactif")
+    review_slot = db.execute(text("""
+        INSERT INTO ia_quota (user_id, feature, plan, tokens_used, credits, reset_at, updated_at)
+        VALUES (:uid, 'alex_review_internal', :plan, 1, 8,
+                date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' + interval '1 day', NOW())
+        ON CONFLICT (user_id, feature) DO UPDATE SET
+            tokens_used = CASE WHEN ia_quota.reset_at <= NOW() THEN 1 ELSE ia_quota.tokens_used + 1 END,
+            credits = 8, plan = EXCLUDED.plan, reset_at = EXCLUDED.reset_at, updated_at = NOW()
+        WHERE (ia_quota.reset_at <= NOW() OR ia_quota.tokens_used < 8)
+          AND (ia_quota.updated_at IS NULL OR ia_quota.updated_at <= NOW() - interval '20 seconds')
+        RETURNING tokens_used
+    """), {"uid": uid, "plan": effective}).scalar_one_or_none()
+    if review_slot is None:
         db.rollback()
-        raise HTTPException(status_code=402, detail="Quota IA atteint")
-    quota = _quota_snapshot(reserved)
-    db.rollback()
+        raise HTTPException(status_code=429, detail="Contrôle qualité : attends 20 secondes entre deux évaluations (8 par jour maximum).")
+    db.commit()
+    reserved_tokens = 0
     result = review_dynamic_mission(mission, deliverable, references)
     usage = result.get("usage") or {}
     measured = _to_int(usage.get("total_tokens"), 0)
     logger.info(
-        "LGD_REVIEW_ACCOUNTING success=%s provider_tokens=%s user_tokens=%s usage_complete=%s",
-        bool(result.get("success")), measured, reserved_tokens, measured > 0,
+        "LGD_REVIEW_ACCOUNTING success=%s provider_tokens=%s user_tokens=0 internal_tokens=%s review_slot=%s usage_complete=%s",
+        bool(result.get("success")), measured, measured, review_slot, measured > 0,
     )
     try:
         _, current_fingerprint, current_references = load_active()

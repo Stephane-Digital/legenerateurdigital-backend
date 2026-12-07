@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -194,6 +195,7 @@ def generate(
     )
     serialized_memories = [] if payload.goal == "rewrite_landing" else [_serialize_memory(row) for row in memories]
 
+    usage_log: list[int] = []
     try:
         content = generate_lead_content(
             goal=payload.goal,
@@ -208,12 +210,20 @@ def generate(
             max_length=max_length,
             cta_url=payload.cta_url,
             page_type=payload.page_type,
+            usage_log=usage_log,
         )
     except Exception as exc:
+        logging.getLogger("uvicorn.error").warning("LGD_LEAD_ACCOUNTING outcome=failed provider_tokens=%s user_tokens=0 attempts=%s", sum(usage_log), len(usage_log))
         # 502 = OpenAI / génération distante invalide, pas une erreur frontend.
         raise HTTPException(status_code=502, detail=f"LEAD_ENGINE_AI_ERROR: {exc}") from exc
 
-    updated_quota = update_quota(db, user_id, estimated_tokens, feature="global")
+    # Only the initial measured response is chargeable; internal retries are LGD costs.
+    # Missing usage must not silently become an estimated user debit.
+    if not usage_log or usage_log[0] <= 0:
+        logging.getLogger("uvicorn.error").warning("LGD_LEAD_ACCOUNTING outcome=missing_usage provider_tokens=%s user_tokens=0", sum(usage_log))
+        raise HTTPException(status_code=502, detail="Consommation IA non mesurable. Aucun débit.")
+    charged_tokens = usage_log[0]
+    updated_quota = update_quota(db, user_id, charged_tokens, feature="global")
     if updated_quota is None:
         raise HTTPException(
             status_code=402,
@@ -223,6 +233,7 @@ def generate(
             },
         )
 
+    logging.getLogger("uvicorn.error").info("LGD_LEAD_ACCOUNTING outcome=success provider_tokens=%s user_tokens=%s internal_tokens=%s attempts=%s estimate=%s usage_complete=%s", sum(usage_log), charged_tokens, sum(usage_log[1:]), len(usage_log), estimated_tokens, all(n > 0 for n in usage_log))
     memory = LeadEngineMemory(
         user_id=user_id,
         memory_type="generation",
@@ -249,7 +260,7 @@ def generate(
     return {
         "content": content,
         "memory_items_used": len(serialized_memories),
-        "tokens_consumed": estimated_tokens,
+        "tokens_consumed": charged_tokens,
         "quota": _quota_snapshot(updated_quota),
     }
 

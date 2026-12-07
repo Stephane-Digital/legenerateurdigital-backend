@@ -872,7 +872,7 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
     from services.user_entitlements import get_base_plan, get_effective_plan
     q = get_or_create_quota(db, uid, feature="global")
     quota = _quota_snapshot(q)
-    base = get_base_plan(db, user_id=uid, fallback=quota["plan"])
+    base = get_base_plan(db, user_id=uid, fallback=getattr(q, "plan", None))
     effective, _ = get_effective_plan(db, user_id=uid, base_plan=base)
     if base == "canceled" or effective not in {"azur", "essentiel", "pro", "ultime"}:
         db.rollback()

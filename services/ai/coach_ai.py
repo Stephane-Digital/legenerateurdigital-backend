@@ -855,6 +855,8 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
             "sans présumer leurs conditions particulières. Ne demande pas de preuve de licence "
             "si la mission ne porte pas sur une vérification juridique. "
             "Un CTA doit correspondre à la vente, pas à une capture gratuite. "
+            "Si le CTA principal renvoie à un guide gratuit au lieu de l’achat, marque unmet le critère de structure commerciale ou d’appel à l’action concerné. "
+            "Ne marque jamais met un critère dont le feedback exige une correction indispensable à sa satisfaction. "
             "Interprète les critères de documentation interne selon leur finalité commerciale, "
             "sans exiger leur reproduction littérale. Ne valide pas un fait externe non démontré. "
             "Distingue les informations réellement manquantes des erreurs rédactionnelles."
@@ -886,7 +888,8 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
                      "Retourne exactement un check par critère numéroté, dans son ordre exact, avec criterion_index (numéro commençant à 1), status "
                     "(met, unmet ou unverifiable) et feedback (explication concrète non vide, maximum 600 caractères). "
                     "Le summary doit être non vide et ne pas dépasser 1000 caractères. "
-                    "Un critère non démontré est unverifiable. Retourne uniquement un JSON "
+                    "Un critère non démontré est unverifiable. Une correction indispensable implique unmet, jamais met. "
+                    "Le résumé ne doit pas contredire les statuts des critères. Retourne uniquement un JSON "
                     "avec checks (liste) et summary (conseils ciblés en français)."
                     + sales_rules
                 )},

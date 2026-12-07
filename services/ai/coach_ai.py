@@ -739,6 +739,7 @@ Ajoute une clé mission : null si confirmationQuestion est non vide, sinon un ob
 title (titre court), objective (objectif opérationnel), durationMinutes (entier positif),
 actions (liste de 2 à 5 étapes concrètes), validationCriteria (liste de 1 à 4 critères observables),
 brief (texte de préparation du module, sans inventer de données).
+Pour une mission de brouillon de page de vente, exige un prix conforme aux données déclarées, jamais une mention publique « non vérifié ». Un CTA commercial de découverte est acceptable pour un brouillon ; ne requiers pas de lien de paiement ou de modalités inconnues sauf si la mission porte explicitement sur la mise en ligne ou le paiement. Ne demande pas de preuve de licence MRR déclarée acquise. Les critères doivent porter sur le livrable immédiat, non sur sa publication.
 Respecte le budget mission_budget_minutes fourni dans le contexte. Réduis le périmètre si nécessaire.
 Le livrable doit correspondre à expectedResult et au module choisi. Ne déclare aucune action réalisée.
 Si une confirmation est nécessaire, module doit être coach et priority doit décrire la vérification,
@@ -834,6 +835,24 @@ def generate_strategic_decision(context: Dict[str, Any]) -> Dict[str, Any]:
         return {"success": False, "error": "strategic_decision_unavailable"}
 
 
+def _sales_review_criteria(mission: Dict[str, Any]) -> list[str]:
+    """Interpret legacy public-copy criteria without altering signed mission identity."""
+    import re
+    import unicodedata
+    def norm(value):
+        return "".join(c for c in unicodedata.normalize("NFKD", str(value).casefold())
+                       if not unicodedata.combining(c))
+    criteria = list(mission["validationCriteria"])
+    scope = norm(str(mission.get("title") or "") + " " + str(mission.get("objective") or ""))
+    if mission.get("module") != "lead_engine" or "page de vente" not in scope:
+        return criteria
+    for i, criterion in enumerate(criteria):
+        c = norm(criterion)
+        if re.fullmatch(r"le prix de [0-9 .,’'€]+ est presente comme une donnee declaree,? non verifiee\.?", c):
+            criteria[i] = re.sub(r" est présenté comme une donnée déclarée,? non vérifiée\.?$", " est affiché conformément au prix déclaré par l’utilisateur, sans mention de contrôle interne.", criterion, flags=re.IGNORECASE)
+    return criteria
+
+
 # S6.C.7: review submitted content, never certify external execution.
 def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_references=None) -> Dict[str, Any]:
     api_key = os.getenv("OPENAI_API_KEY") or os.getenv("OPENAI_KEY") or ""
@@ -847,6 +866,8 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
         sales_review = mission.get("module") == "lead_engine" and "page de vente" in (
             str(mission.get("title") or "") + " " + str(mission.get("objective") or "")
         ).lower()
+        effective_criteria = _sales_review_criteria(mission)
+        review_mission = {**mission, "validationCriteria": effective_criteria}
         sales_rules = (
             " Pour une page de vente, distingue le texte public du dossier interne. "
             "Un avatar est exploité implicitement : son prénom et sa fiche ne doivent pas apparaître. "
@@ -854,7 +875,7 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
             "Une formation MRR déclarée acquise implique des droits de revente déclarés, "
             "sans présumer leurs conditions particulières. Ne demande pas de preuve de licence "
             "si la mission ne porte pas sur une vérification juridique. "
-            "Un CTA doit correspondre à la vente, pas à une capture gratuite. "
+            "Un CTA doit correspondre à la vente, pas à une capture gratuite. Pour un brouillon, Découvrir l’offre est acceptable ; ne requiers pas de modalités de paiement inconnues sauf critère explicite de mise en service. Les critères numérotés interprétés font foi. Ne demande jamais une mention publique ou annexe de prix non vérifié. "
             "Si le CTA principal renvoie à un guide gratuit au lieu de l’achat, marque unmet le critère de structure commerciale ou d’appel à l’action concerné. "
             "Ne marque jamais met un critère dont le feedback exige une correction indispensable à sa satisfaction. "
             "Interprète les critères de documentation interne selon leur finalité commerciale, "
@@ -893,7 +914,7 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
                     "avec checks (liste) et summary (conseils ciblés en français)."
                     + sales_rules
                 )},
-                {"role": "user", "content": json.dumps({"mission": mission, "numbered_criteria": [{"criterion_index": n, "criterion": c} for n, c in enumerate(criteria, 1)], "deliverable": deliverable, "accepted_references": accepted_references or []}, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps({"mission": review_mission, "numbered_criteria": [{"criterion_index": n, "criterion": c} for n, c in enumerate(effective_criteria, 1)], "deliverable": deliverable, "accepted_references": accepted_references or []}, ensure_ascii=False)},
             ],
             max_completion_tokens=1200,
             response_format={"type": "json_schema", "json_schema": {"name": "mission_review", "strict": True, "schema": review_schema}},
@@ -926,7 +947,7 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
             feedback = check["feedback"]
             if not isinstance(feedback, str) or not feedback.strip() or len(feedback) > 1000:
                 raise ValueError("invalid feedback")
-            normalized.append({"criterion": criterion, "status": check["status"], "feedback": feedback.strip()})
+            normalized.append({"criterion": criterion, "status": check["status"], "feedback": feedback.strip(), "effective_criterion": effective_criteria[index - 1]})
         return {"success": True, "source": "openai", "checks": normalized,
                 "summary": summary.strip(), "eligible": all(c["status"] == "met" for c in normalized),
                 "usage": _extract_usage(getattr(response, "usage", None))}

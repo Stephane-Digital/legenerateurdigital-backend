@@ -889,8 +889,9 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
                     "type": "object", "additionalProperties": False,
                     "properties": {"criterion_index": {"type": "integer"},
                                    "status": {"type": "string", "enum": ["met", "unmet", "unverifiable"]},
-                                   "feedback": {"type": "string"}},
-                    "required": ["criterion_index", "status", "feedback"]}},
+                                   "feedback": {"type": "string"},
+                                   "responsibility": {"type": "string", "enum": ["none", "lgd_correction", "missing_information", "external_verification"]}},
+                    "required": ["criterion_index", "status", "feedback", "responsibility"]}},
                 "summary": {"type": "string"}},
             "required": ["checks", "summary"],
         }
@@ -910,6 +911,7 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
                     "(met, unmet ou unverifiable) et feedback (explication concrète non vide, maximum 600 caractères). "
                     "Le summary doit être non vide et ne pas dépasser 1000 caractères. "
                     "Un critère non démontré est unverifiable. Une correction indispensable implique unmet, jamais met. "
+                    "Pour chaque check, responsibility vaut none si met ; lgd_correction uniquement si une correction rédactionnelle est réalisable avec les faits disponibles ; missing_information si une donnée indispensable manque ; external_verification si une preuve externe est nécessaire. Ne demande pas à l’utilisateur de corriger une erreur rédactionnelle. "
                     "Le résumé ne doit pas contredire les statuts des critères. Retourne uniquement un JSON "
                     "avec checks (liste) et summary (conseils ciblés en français)."
                     + sales_rules
@@ -947,7 +949,14 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
             feedback = check["feedback"]
             if not isinstance(feedback, str) or not feedback.strip() or len(feedback) > 1000:
                 raise ValueError("invalid feedback")
-            normalized.append({"criterion": criterion, "status": check["status"], "feedback": feedback.strip(), "effective_criterion": effective_criteria[index - 1]})
+            responsibility = check.get("responsibility")
+            if responsibility not in {"none", "lgd_correction", "missing_information", "external_verification"}:
+                raise ValueError("invalid responsibility")
+            if check["status"] == "met":
+                responsibility = "none"
+            elif responsibility == "none" or (check["status"] == "unverifiable" and responsibility == "lgd_correction"):
+                responsibility = "external_verification"
+            normalized.append({"criterion": criterion, "status": check["status"], "feedback": feedback.strip(), "effective_criterion": effective_criteria[index - 1], "responsibility": responsibility})
         return {"success": True, "source": "openai", "checks": normalized,
                 "summary": summary.strip(), "eligible": all(c["status"] == "met" for c in normalized),
                 "usage": _extract_usage(getattr(response, "usage", None))}

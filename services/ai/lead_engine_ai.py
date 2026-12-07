@@ -949,7 +949,7 @@ def build_lead_prompt(
     # Alex mission briefs describe the work, not the product sold.
     # Scope the dedicated prompt to complete sales-page missions.
     alex_sales = (
-        _norm(safe_goal) == "landing_complete"
+        _norm(safe_goal) in {"landing_complete", "rewrite_landing"}
         and (
             safe_brief.startswith("LGD_BRIEF_METIER_V1:VENTE")
             or (
@@ -1363,7 +1363,7 @@ def generate_lead_content(
     )
 
     alex_sales = prompt.startswith("MISSION ALEX — PAGE DE VENTE PAYANTE")
-    is_landing = _is_landing_complete_goal(goal, inferred_page_type)
+    is_landing = alex_sales or _is_landing_complete_goal(goal, inferred_page_type)
     if is_landing:
         char_limit = max(char_limit, DEFAULT_OUTPUT_CHARS)
 
@@ -1376,13 +1376,18 @@ def generate_lead_content(
     errors: list[str] = []
     weak_outputs: list[str] = []
 
+    total_attempts = 0
     for candidate_model in candidate_models:
         attempts = [prompt]
         if is_landing:
             attempts.append(_strict_retry_prompt(prompt, 1))
-            attempts.append(_strict_retry_prompt(prompt, 2))
+            if not alex_sales or len(candidate_models) == 1:
+                attempts.append(_strict_retry_prompt(prompt, 2))
 
         for index, attempt_prompt in enumerate(attempts, start=1):
+            if alex_sales and total_attempts >= 3:
+                break
+            total_attempts += 1
             try:
                 raw = _completion_attempt(
                     client,

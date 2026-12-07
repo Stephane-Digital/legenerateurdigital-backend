@@ -893,12 +893,28 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
         raise HTTPException(status_code=429, detail="Contrôle qualité : attends 20 secondes entre deux évaluations (8 par jour maximum).")
     db.commit()
     reserved_tokens = 0
+    from services.ai.coach_ai import correct_reviewed_sales_draft
     result = review_dynamic_mission(mission, deliverable, references)
-    usage = result.get("usage") or {}
-    measured = _to_int(usage.get("total_tokens"), 0)
-    logger.info(
-        "LGD_REVIEW_ACCOUNTING success=%s provider_tokens=%s user_tokens=0 internal_tokens=%s review_slot=%s usage_complete=%s",
-        bool(result.get("success")), measured, measured, review_slot, measured > 0,
+    usage_parts = [_to_int((result.get("usage") or {}).get("total_tokens"), 0)]
+    correction = correct_reviewed_sales_draft(mission, deliverable, result)
+    correction_status = "not_needed" if result.get("eligible") else "not_applicable"
+    corrected_deliverable = None
+    if correction.get("attempted"):
+        correction_status = "not_accepted"
+        usage_parts.append(_to_int((correction.get("usage") or {}).get("total_tokens"), 0))
+        candidate = correction.get("candidate")
+        if isinstance(candidate, str) and candidate:
+            second = review_dynamic_mission(mission, candidate, references)
+            usage_parts.append(_to_int((second.get("usage") or {}).get("total_tokens"), 0))
+            if second.get("success") and second.get("eligible") and second.get("source") == "openai":
+                corrected_deliverable = candidate
+                correction_status = "accepted_preview"
+                result = second
+    measured = sum(usage_parts)
+    logging.getLogger("uvicorn.error").info(
+        "LGD_REVIEW_ACCOUNTING success=%s provider_tokens=%s user_tokens=0 internal_tokens=%s review_slot=%s usage_complete=%s correction=%s",
+        bool(result.get("success")), measured, measured, review_slot,
+        all(n > 0 for n in usage_parts), correction_status,
     )
     try:
         _, current_fingerprint, current_references = load_active()
@@ -909,6 +925,13 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
     if current_fingerprint != fingerprint:
         return {"success": False, "error": "mission_context_changed",
                 "tokens_consumed": reserved_tokens, "quota": quota}
+    result["correction_status"] = correction_status
+    if corrected_deliverable is not None:
+        # Preview only until the client supports explicit adoption (D4).
+        # Never sign the original with checks belonging to a different text.
+        result["corrected_deliverable"] = corrected_deliverable
+        result["eligible"] = False
+        result["correction_requires_adoption"] = True
     if result.get("success") and result.get("eligible") and result.get("source") == "openai":
         import hashlib
         from datetime import datetime, timezone

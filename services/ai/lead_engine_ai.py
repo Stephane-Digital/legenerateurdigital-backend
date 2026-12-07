@@ -1098,7 +1098,7 @@ def _text_from_responses_response(response: Any) -> str:
     return "\n".join(parts).strip()
 
 
-def _chat_completion(client: Any, *, model: str, messages: list[dict[str, str]], char_limit: int) -> str:
+def _chat_completion(client: Any, *, model: str, messages: list[dict[str, str]], char_limit: int, usage_log: Optional[list[int]] = None) -> str:
     max_out = _target_output_tokens(char_limit)
 
     if model.lower() == "gpt-6-luna":
@@ -1110,6 +1110,8 @@ def _chat_completion(client: Any, *, model: str, messages: list[dict[str, str]],
             max_completion_tokens=max_out,
         )
         usage = getattr(response, "usage", None)
+        if usage_log is not None:
+            usage_log.append(int(getattr(usage, "total_tokens", 0) or 0))
         choices = getattr(response, "choices", None) or []
         logging.getLogger("uvicorn.error").info(
             "LGD_LEAD_ENGINE requested_model=%s returned_model=%s total_tokens=%s finish=%s",
@@ -1155,10 +1157,12 @@ def _chat_completion(client: Any, *, model: str, messages: list[dict[str, str]],
         model, getattr(response, "model", None),
         getattr(getattr(response, "usage", None), "total_tokens", None),
     )
+    if usage_log is not None:
+        usage_log.append(int(getattr(getattr(response, "usage", None), "total_tokens", 0) or 0))
     return _text_from_chat_response(response)
 
 
-def _responses_completion(client: Any, *, model: str, prompt: str, char_limit: int) -> str:
+def _responses_completion(client: Any, *, model: str, prompt: str, char_limit: int, usage_log: Optional[list[int]] = None) -> str:
     if not hasattr(client, "responses"):
         return ""
 
@@ -1183,6 +1187,8 @@ def _responses_completion(client: Any, *, model: str, prompt: str, char_limit: i
     except Exception:
         return ""
 
+    if usage_log is not None:
+        usage_log.append(int(getattr(getattr(response, "usage", None), "total_tokens", 0) or 0))
     return _text_from_responses_response(response)
 
 
@@ -1308,7 +1314,7 @@ def _strict_retry_prompt(prompt: str, attempt: int) -> str:
     )
 
 
-def _completion_attempt(client: Any, *, model: str, prompt: str, char_limit: int) -> str:
+def _completion_attempt(client: Any, *, model: str, prompt: str, char_limit: int, usage_log: Optional[list[int]] = None) -> str:
     system = SYSTEM_PROMPT
     if prompt.startswith("MISSION ALEX — PAGE DE VENTE PAYANTE"):
         system = (
@@ -1322,13 +1328,13 @@ def _completion_attempt(client: Any, *, model: str, prompt: str, char_limit: int
         {"role": "user", "content": prompt},
     ]
 
-    content = _chat_completion(client, model=model, messages=messages, char_limit=char_limit)
+    content = _chat_completion(client, model=model, messages=messages, char_limit=char_limit, usage_log=usage_log)
     if content:
         return content
 
     if prompt.startswith("MISSION ALEX — PAGE DE VENTE PAYANTE"):
         return ""  # Ne pas réintroduire le prompt système historique de capture.
-    return _responses_completion(client, model=model, prompt=prompt, char_limit=char_limit)
+    return _responses_completion(client, model=model, prompt=prompt, char_limit=char_limit, usage_log=usage_log)
 
 
 def generate_lead_content(
@@ -1345,6 +1351,7 @@ def generate_lead_content(
     max_length: Optional[int] = None,
     cta_url: Optional[str] = None,
     page_type: Optional[str] = None,
+    usage_log: Optional[list[int]] = None,
 ) -> str:
     client = _get_client()
     prompt, char_limit, inferred_page_type = build_lead_prompt(
@@ -1394,6 +1401,7 @@ def generate_lead_content(
                     model=candidate_model,
                     prompt=attempt_prompt,
                     char_limit=char_limit,
+                    usage_log=usage_log,
                 )
                 compact = _compact_output(raw, char_limit=char_limit, page_type=inferred_page_type) if raw else ""
 

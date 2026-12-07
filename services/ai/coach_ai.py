@@ -844,6 +844,21 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
     try:
         from openai import OpenAI
         criteria = mission["validationCriteria"]
+        sales_review = mission.get("module") == "lead_engine" and "page de vente" in (
+            str(mission.get("title") or "") + " " + str(mission.get("objective") or "")
+        ).lower()
+        sales_rules = (
+            " Pour une page de vente, distingue le texte public du dossier interne. "
+            "Un avatar est exploité implicitement : son prénom et sa fiche ne doivent pas apparaître. "
+            "Le prix renseigné est un prix commercial, sans mention de contrôle interne. "
+            "Une formation MRR déclarée acquise implique des droits de revente déclarés, "
+            "sans présumer leurs conditions particulières. Ne demande pas de preuve de licence "
+            "si la mission ne porte pas sur une vérification juridique. "
+            "Un CTA doit correspondre à la vente, pas à une capture gratuite. "
+            "Interprète les critères de documentation interne selon leur finalité commerciale, "
+            "sans exiger leur reproduction littérale. Ne valide pas un fait externe non démontré. "
+            "Distingue les informations réellement manquantes des erreurs rédactionnelles."
+        ) if sales_review else ""
         review_schema = {
             "type": "object", "additionalProperties": False,
             "properties": {
@@ -873,6 +888,7 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
                     "Le summary doit être non vide et ne pas dépasser 1000 caractères. "
                     "Un critère non démontré est unverifiable. Retourne uniquement un JSON "
                     "avec checks (liste) et summary (conseils ciblés en français)."
+                    + sales_rules
                 )},
                 {"role": "user", "content": json.dumps({"mission": mission, "numbered_criteria": [{"criterion_index": n, "criterion": c} for n, c in enumerate(criteria, 1)], "deliverable": deliverable, "accepted_references": accepted_references or []}, ensure_ascii=False)},
             ],

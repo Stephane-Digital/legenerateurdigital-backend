@@ -1362,6 +1362,7 @@ def generate_lead_content(
         page_type=page_type,
     )
 
+    alex_sales = prompt.startswith("MISSION ALEX — PAGE DE VENTE PAYANTE")
     is_landing = _is_landing_complete_goal(goal, inferred_page_type)
     if is_landing:
         char_limit = max(char_limit, DEFAULT_OUTPUT_CHARS)
@@ -1396,6 +1397,18 @@ def generate_lead_content(
                     continue
 
                 if is_landing:
+                    if alex_sales:
+                        # Check the final public text, not the internal brief.
+                        visible = _visible_text(compact)
+                        forbidden = re.search(
+                            r"recevoir\s+(?:le|un|votre)\s+guide\s+gratuit|"
+                            r"brouillon\s+gratuit|donn[ée]es?\s+d[ée]clar[ée]es?\s+(?:et\s+)?non\s+v[ée]rifi[ée]es?|"
+                            r"crit[èe]res?\s+de\s+validation|LGD_BRIEF_METIER",
+                            visible, re.I,
+                        )
+                        if forbidden or _missing_required_blocks(compact):
+                            errors.append("Page de vente Alex non conforme au contrat public")
+                            continue
                     if _is_strong_landing_output(compact):
                         return compact
                     weak_outputs.append(compact)
@@ -1413,6 +1426,9 @@ def generate_lead_content(
     # en erreur bloquante côté frontend. Si OpenAI fournit une sortie imparfaite mais
     # exploitable, on renvoie la meilleure version au lieu d'afficher
     # « Génération IA impossible ».
+    if alex_sales:
+        raise RuntimeError("La page de vente n’a pas satisfait le contrôle qualité interne. Aucun débit de génération.")
+
     if weak_outputs:
         best = sorted(weak_outputs, key=_landing_quality_score, reverse=True)[0]
         if is_landing and _landing_block_count(best) >= 2:

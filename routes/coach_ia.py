@@ -866,7 +866,8 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
 
     mission, fingerprint, references = load_active()
     reference_snapshot = json.dumps(references, ensure_ascii=False, sort_keys=True)
-    # Reserve using the existing canonical global + daily quota mechanism.
+    # Keep the existing pre-call reservation until a concurrency-safe settlement
+    # mechanism is available. Record measured usage without exposing submitted text.
     reserved_tokens = max(1800, _estimate_tokens(fingerprint + deliverable + reference_snapshot) + 2400)
     q = get_or_create_quota(db, uid, feature="global")
     if _quota_snapshot(q)["remaining"] < reserved_tokens:
@@ -879,6 +880,12 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
     quota = _quota_snapshot(reserved)
     db.rollback()
     result = review_dynamic_mission(mission, deliverable, references)
+    usage = result.get("usage") or {}
+    measured = _to_int(usage.get("total_tokens"), 0)
+    logger.info(
+        "LGD_REVIEW_ACCOUNTING success=%s provider_tokens=%s user_tokens=%s usage_complete=%s",
+        bool(result.get("success")), measured, reserved_tokens, measured > 0,
+    )
     try:
         _, current_fingerprint, current_references = load_active()
         if json.dumps(current_references, ensure_ascii=False, sort_keys=True) != reference_snapshot:

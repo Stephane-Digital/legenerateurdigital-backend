@@ -932,16 +932,17 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
         result["corrected_deliverable"] = corrected_deliverable
         result["eligible"] = False
         result["correction_requires_adoption"] = True
-    if result.get("success") and result.get("eligible") and result.get("source") == "openai":
+    if result.get("success") and (result.get("eligible") or corrected_deliverable is not None) and result.get("source") == "openai":
         import hashlib
         from datetime import datetime, timezone
         from jose import jwt
         from routes.auth import JWT_SECRET, JWT_ALGORITHM
-        result["completion_token"] = jwt.encode({
+        token_key = "correction_completion_token" if corrected_deliverable is not None else "completion_token"
+        result[token_key] = jwt.encode({
             "aud": "lgd-mission-completion", "uid": uid,
             "scope": mission["project_scope"], "mid": payload.mission_id,
             "fingerprint": hashlib.sha256(fingerprint.encode()).hexdigest(),
-            "digest": hashlib.sha256(deliverable.encode()).hexdigest(),
+            "digest": hashlib.sha256((corrected_deliverable or deliverable).encode()).hexdigest(),
             "checks": result["checks"], "summary": result["summary"],
             "exp": int(datetime.now(timezone.utc).timestamp()) + 1800,
         }, JWT_SECRET, algorithm=JWT_ALGORITHM)

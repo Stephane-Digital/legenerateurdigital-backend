@@ -1089,6 +1089,135 @@ def adopt_strategic_correction(payload: StrategicCorrectionAdoptIn,
             "project_scope": scope, "correction_adopted": True, "tokens_consumed": 0}
 
 
+# OCTIES C3: independent versioned editor storage. Client graphics never certify a mission.
+class StrategicLayerWorkspace(Base):
+    __tablename__ = "alex_strategic_layer_workspaces"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    project_scope = Column(String(200), nullable=False)
+    mission_id = Column(String(64), nullable=False)
+    revision = Column(Integer, nullable=False, default=1)
+    original_json = Column(Text, nullable=False)
+    current_json = Column(Text, nullable=False)
+    correction_digest = Column(String(64), nullable=True)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    __table_args__ = (UniqueConstraint("user_id", "project_scope", "mission_id", name="uq_alex_layer_workspace_scope"),)
+
+
+class StrategicCanvasIn(BaseModel):
+    layers: list[Dict[str, Any]]
+    height: int = Field(..., ge=1, le=100000)
+    cta: str = Field(default="", max_length=4096)
+
+
+class StrategicWorkspaceIn(BaseModel):
+    mission_id: str = Field(..., min_length=64, max_length=64)
+    expected_revision: int = Field(..., ge=0)
+    canvas: StrategicCanvasIn
+    original: Optional[StrategicCanvasIn] = None
+    corrected_deliverable: Optional[str] = Field(default=None, max_length=16000)
+
+
+def _strategic_layer_scope(db, uid, mission_id, lock=False):
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json
+    query = db.query(CoachProfile).filter(CoachProfile.user_id == uid).populate_existing()
+    cp = (query.with_for_update() if lock else query).one_or_none()
+    profile = _parse_json(cp.profile_json) if cp is not None else {}
+    project = profile.get("alex_business_project") or {}
+    form = (profile.get("coach_v2") or {}).get("context") or {}
+    active = profile.get("alex_dynamic_mission_v1")
+    scope = form.get("startedAtISO")
+    if (not scope or not project.get("offerDescription")
+            or project.get("offerDescription") != form.get("offerDescription")
+            or not isinstance(active, dict) or active.get("project_scope") != scope
+            or active.get("status") != "active" or active.get("id") != mission_id
+            or active.get("module") != "lead_engine"):
+        raise HTTPException(status_code=409, detail="Mission Lead Engine inactive")
+    return scope, active
+
+
+def _encode_strategic_canvas(canvas):
+    import json
+    if not canvas.layers or len(canvas.layers) > 500:
+        raise HTTPException(status_code=422, detail="Calques vides ou trop nombreux")
+    ids = [layer.get("id") for layer in canvas.layers]
+    if any(not isinstance(i, str) or not i or len(i) > 200 for i in ids) or len(set(ids)) != len(ids):
+        raise HTTPException(status_code=422, detail="Identifiants de calques invalides")
+    try:
+        value = json.dumps({"layers": canvas.layers, "height": canvas.height, "cta": canvas.cta},
+                           ensure_ascii=False, allow_nan=False)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=422, detail="Canvas invalide")
+    if len(value.encode("utf-8")) > 4 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Canvas trop volumineux")
+    return value
+
+
+@router.get("/strategic-mission/layer-workspace")
+def get_strategic_layer_workspace(mission_id: str, current_user=Depends(get_current_user),
+                                  db: Session = Depends(get_db)):
+    import json
+    uid = _current_user_id(current_user)
+    scope, _ = _strategic_layer_scope(db, uid, mission_id)
+    row = db.query(StrategicLayerWorkspace).filter_by(
+        user_id=uid, project_scope=scope, mission_id=mission_id).one_or_none()
+    return {"success": True, "mission_id": mission_id, "project_scope": scope,
+            "workspace": None if row is None else {
+                "revision": row.revision, "original": json.loads(row.original_json),
+                "canvas": json.loads(row.current_json), "correction_digest": row.correction_digest,
+                "updated_at": row.updated_at.isoformat()}, "tokens_consumed": 0}
+
+
+@router.put("/strategic-mission/layer-workspace")
+def save_strategic_layer_workspace(payload: StrategicWorkspaceIn,
+                                   current_user=Depends(get_current_user),
+                                   db: Session = Depends(get_db)):
+    import json
+    import hashlib
+    uid = _current_user_id(current_user)
+    canvas = _encode_strategic_canvas(payload.canvas)
+    original = _encode_strategic_canvas(payload.original) if payload.original is not None else None
+    scope, active = _strategic_layer_scope(db, uid, payload.mission_id, lock=True)
+    row = db.query(StrategicLayerWorkspace).filter_by(
+        user_id=uid, project_scope=scope, mission_id=payload.mission_id).with_for_update().one_or_none()
+    revision = row.revision if row is not None else 0
+    if revision != payload.expected_revision:
+        raise HTTPException(status_code=409, detail="Version du canvas modifiée")
+    digest = None
+    if payload.corrected_deliverable is not None:
+        review = db.query(StrategicReviewSnapshot).filter_by(
+            user_id=uid, project_scope=scope, mission_id=payload.mission_id).one_or_none()
+        fingerprint = hashlib.sha256(json.dumps(active, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        result = json.loads(review.result_json) if review is not None and review.fingerprint == fingerprint else {}
+        if not result.get("correction_adopted") or result.get("corrected_deliverable") != payload.corrected_deliverable.strip():
+            raise HTTPException(status_code=409, detail="Correction non adoptée ou obsolète")
+        visible = [layer for layer in payload.canvas.layers if layer.get("type") == "text" and layer.get("visible") is not False]
+        try:
+            visible.sort(key=lambda layer: float(layer.get("y") or 0))
+            actual = " ".join(" ".join(str(layer.get("text") or "").split()) for layer in visible).strip()
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Position des calques invalide")
+        if not actual or actual != " ".join(payload.corrected_deliverable.split()):
+            raise HTTPException(status_code=422, detail="Texte des calques différent de la correction")
+        digest = hashlib.sha256(payload.corrected_deliverable.strip().encode()).hexdigest()
+        if row is None and original is None:
+            raise HTTPException(status_code=422, detail="Sauvegarde originale requise")
+    if row is None:
+        row = StrategicLayerWorkspace(user_id=uid, project_scope=scope, mission_id=payload.mission_id,
+                                      revision=1, original_json=original or canvas, current_json=canvas,
+                                      correction_digest=digest)
+        db.add(row)
+    else:
+        # Keep the first original immutable; later writes update only the working canvas.
+        row.current_json = canvas
+        row.correction_digest = digest
+        row.revision = revision + 1
+        row.updated_at = func.now()
+    db.commit()
+    return {"success": True, "revision": revision + 1, "tokens_consumed": 0}
+
+
 class DynamicMissionCompleteIn(DynamicMissionReviewIn):
     completion_token: str = Field(..., min_length=1, max_length=24000)
     confirm: bool = False

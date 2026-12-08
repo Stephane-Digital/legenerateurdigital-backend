@@ -951,10 +951,31 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
         if isinstance(candidate, str) and candidate:
             second = review_dynamic_mission(mission, candidate, references)
             usage_parts.append(_to_int((second.get("usage") or {}).get("total_tokens"), 0))
-            if second.get("success") and second.get("eligible") and second.get("source") == "openai":
-                corrected_deliverable = candidate
-                correction_status = "accepted_preview"
-                result = second
+            if second.get("success") and second.get("source") == "openai":
+                before = result.get("checks") or []
+                after = second.get("checks") or []
+                aligned = bool(before) and len(before) == len(after) and all(
+                    a.get("criterion") == b.get("criterion") for a, b in zip(before, after))
+                if aligned:
+                    targets = [i for i, c in enumerate(before) if c.get("status") == "unmet"
+                               and c.get("responsibility") == "lgd_correction"]
+                    protected = all(
+                        b.get("status") == a.get("status") and
+                        b.get("responsibility") == a.get("responsibility")
+                        for i, (a, b) in enumerate(zip(before, after)) if i not in targets)
+                    improved = bool(targets) and all(after[i].get("status") == "met" for i in targets)
+                    if protected and improved:
+                        if second.get("eligible") and all(c.get("status") == "met" for c in after):
+                            corrected_deliverable = candidate
+                            correction_status = "accepted_preview"
+                            result = second
+                        else:
+                            # Partial preview is not a completion authorization.
+                            correction_status = "partial_preview"
+                            result["partial_corrected_deliverable"] = candidate
+                            result["partial_correction_checks"] = after
+                            result["partial_correction_summary"] = second.get("summary")
+                            result["eligible"] = False
     measured = sum(usage_parts)
     logging.getLogger("uvicorn.error").info(
         "LGD_REVIEW_ACCOUNTING success=%s provider_tokens=%s user_tokens=0 internal_tokens=%s review_slot=%s usage_complete=%s correction=%s",

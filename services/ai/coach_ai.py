@@ -743,6 +743,7 @@ Ajoute une clé mission : null si confirmationQuestion est non vide, sinon un ob
 title (titre court), objective (objectif opérationnel), durationMinutes (entier positif),
 actions (liste de 2 à 5 étapes concrètes), validationCriteria (liste de 1 à 4 critères observables),
 brief (texte de préparation du module, sans inventer de données).
+Pour lead_engine, ajoute work_mode (creation, continuation ou revision) et reference_key (vide pour creation, sinon clé exacte de accepted_mission_artifacts). Une continuation ajoute uniquement du contenu ; une revision modifie un acquis identifié.
 Pour une mission de brouillon de page de vente, exige un prix conforme aux données déclarées, jamais une mention publique « non vérifié ». Un CTA commercial de découverte est acceptable pour un brouillon ; ne requiers pas de lien de paiement ou de modalités inconnues sauf si la mission porte explicitement sur la mise en ligne ou le paiement. Ne demande pas de preuve de licence MRR déclarée acquise. Les critères doivent porter sur le livrable immédiat, non sur sa publication.
 Respecte le budget mission_budget_minutes fourni dans le contexte. Réduis le périmètre si nécessaire.
 Le livrable doit correspondre à expectedResult et au module choisi. Ne déclare aucune action réalisée.
@@ -826,6 +827,15 @@ def generate_strategic_decision(context: Dict[str, Any]) -> Dict[str, Any]:
                 if any(not isinstance(v, str) or not v.strip() or len(v) > 400 for v in values):
                     raise ValueError("invalid mission item")
                 mission[key] = [v.strip() for v in values]
+            if decision["module"] == "lead_engine":
+                mode = raw.get("work_mode")
+                key = raw.get("reference_key")
+                keys = {item["key"] for item in context.get("accepted_mission_artifacts", [])}
+                if mode not in {"creation", "continuation", "revision"} or not isinstance(key, str):
+                    raise ValueError("invalid lead work mode")
+                if (mode == "creation" and key) or (mode != "creation" and key not in keys):
+                    raise ValueError("invalid lead reference")
+                mission.update(work_mode=mode, reference_key=key)
             duration = raw.get("durationMinutes")
             budget = context.get("mission_budget_minutes", 30)
             if type(duration) is not int or not 1 <= duration <= budget:

@@ -948,6 +948,7 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
         correction_status = "not_accepted"
         usage_parts.append(_to_int((correction.get("usage") or {}).get("total_tokens"), 0))
         candidate = correction.get("candidate")
+        logging.getLogger("uvicorn.error").info("LGD_CORRECTION_GATE candidate_available=%s", bool(isinstance(candidate, str) and candidate))
         if isinstance(candidate, str) and candidate:
             second = review_dynamic_mission(mission, candidate, references)
             usage_parts.append(_to_int((second.get("usage") or {}).get("total_tokens"), 0))
@@ -959,11 +960,17 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
                 if aligned:
                     targets = [i for i, c in enumerate(before) if c.get("status") == "unmet"
                                and c.get("responsibility") == "lgd_correction"]
+                    # Preserve satisfied checks; unresolved checks may change classification
+                    # but must not be silently certified by a partial correction.
                     protected = all(
-                        b.get("status") == a.get("status") and
-                        b.get("responsibility") == a.get("responsibility")
+                        (b.get("status") == "met" if a.get("status") == "met"
+                         else b.get("status") in ("unmet", "unverifiable"))
                         for i, (a, b) in enumerate(zip(before, after)) if i not in targets)
-                    improved = bool(targets) and all(after[i].get("status") == "met" for i in targets)
+                    improved = bool(targets) and any(after[i].get("status") == "met" for i in targets)
+                    logging.getLogger("uvicorn.error").info(
+                        "LGD_CORRECTION_GATE aligned=True protected=%s improved=%s targets=%s resolved=%s",
+                        protected, improved, len(targets),
+                        sum(after[i].get("status") == "met" for i in targets))
                     if protected and improved:
                         if second.get("eligible") and all(c.get("status") == "met" for c in after):
                             corrected_deliverable = candidate

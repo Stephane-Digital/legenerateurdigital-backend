@@ -796,6 +796,23 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
     return result
 
 
+# OCTIES A: separate server-owned storage, never merged from client profile JSON.
+from database import Base
+from sqlalchemy import Column, Integer, String, Text, ForeignKey, UniqueConstraint, DateTime, func
+
+class StrategicReviewSnapshot(Base):
+    __tablename__ = "alex_strategic_review_snapshots"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    project_scope = Column(String(200), nullable=False)
+    mission_id = Column(String(64), nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    deliverable = Column(Text, nullable=False)
+    result_json = Column(Text, nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    __table_args__ = (UniqueConstraint("user_id", "project_scope", "mission_id", name="uq_alex_review_snapshot_scope"),)
+
+
 class DynamicMissionReviewIn(BaseModel):
     mission_id: str = Field(..., min_length=64, max_length=64)
     deliverable: str = Field(..., min_length=1, max_length=16000)
@@ -816,10 +833,9 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
     if not deliverable:
         raise HTTPException(status_code=422, detail="Livrable vide")
 
-    def load_active():
-        cp = db.query(CoachProfile).filter(
-            CoachProfile.user_id == uid
-        ).populate_existing().one_or_none()
+    def load_active(lock=False):
+        query = db.query(CoachProfile).filter(CoachProfile.user_id == uid).populate_existing()
+        cp = (query.with_for_update() if lock else query).one_or_none()
         profile = _parse_json(cp.profile_json) if cp is not None else {}
         project = profile.get("alex_business_project") or {}
         form = (profile.get("coach_v2") or {}).get("context") or {}
@@ -917,7 +933,7 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
         all(n > 0 for n in usage_parts), correction_status,
     )
     try:
-        _, current_fingerprint, current_references = load_active()
+        _, current_fingerprint, current_references = load_active(lock=True)
         if json.dumps(current_references, ensure_ascii=False, sort_keys=True) != reference_snapshot:
             current_fingerprint = None
     except HTTPException:
@@ -946,9 +962,78 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
             "checks": result["checks"], "summary": result["summary"],
             "exp": int(datetime.now(timezone.utc).timestamp()) + 1800,
         }, JWT_SECRET, algorithm=JWT_ALGORITHM)
-    return {**result, "mission_id": payload.mission_id,
-            "project_scope": mission["project_scope"], "review_only": True,
-            "tokens_consumed": reserved_tokens, "quota": quota}
+    response = {**result, "mission_id": payload.mission_id,
+                "project_scope": mission["project_scope"], "review_only": True,
+                "tokens_consumed": reserved_tokens, "quota": quota}
+    if result.get("success") and result.get("source") == "openai":
+        import hashlib
+        from sqlalchemy.dialects.postgresql import insert
+        # Store only server-generated evaluation; no auth token or quota snapshot.
+        saved = {k: v for k, v in response.items() if k != "quota"}
+        try:
+            statement = insert(StrategicReviewSnapshot).values(
+                user_id=uid, project_scope=mission["project_scope"],
+                mission_id=payload.mission_id,
+                fingerprint=hashlib.sha256(fingerprint.encode()).hexdigest(),
+                deliverable=deliverable, result_json=json.dumps(saved, ensure_ascii=False))
+            db.execute(statement.on_conflict_do_update(
+                constraint="uq_alex_review_snapshot_scope",
+                set_={"fingerprint": statement.excluded.fingerprint,
+                      "deliverable": statement.excluded.deliverable,
+                      "result_json": statement.excluded.result_json, "updated_at": func.now()}))
+            db.commit()
+            response["snapshot_saved"] = True
+        except Exception:
+            db.rollback()
+            logging.getLogger("uvicorn.error").exception("LGD_REVIEW_SNAPSHOT save failed")
+            response["snapshot_saved"] = False
+    else:
+        db.rollback()
+    return response
+
+
+@router.get("/strategic-mission/review-snapshot")
+def get_strategic_review_snapshot(current_user=Depends(get_current_user),
+                                  db: Session = Depends(get_db)):
+    """Read the latest server evaluation for the authenticated active mission."""
+    import json
+    import hashlib
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json
+    from jose import jwt, JWTError
+    from routes.auth import JWT_SECRET, JWT_ALGORITHM
+    uid = _current_user_id(current_user)
+    cp = db.query(CoachProfile).filter(CoachProfile.user_id == uid).one_or_none()
+    profile = _parse_json(cp.profile_json) if cp is not None else {}
+    project = profile.get("alex_business_project") or {}
+    form = (profile.get("coach_v2") or {}).get("context") or {}
+    active = profile.get("alex_dynamic_mission_v1")
+    scope = form.get("startedAtISO")
+    empty = {"success": True, "snapshot": None, "tokens_consumed": 0}
+    if (not scope or not project.get("offerDescription")
+            or project.get("offerDescription") != form.get("offerDescription")
+            or not isinstance(active, dict) or active.get("project_scope") != scope
+            or active.get("status") != "active"):
+        return empty
+    row = db.query(StrategicReviewSnapshot).filter_by(
+        user_id=uid, project_scope=scope, mission_id=active.get("id")).one_or_none()
+    fingerprint = hashlib.sha256(json.dumps(active, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if row is None or row.fingerprint != fingerprint:
+        return empty
+    result = json.loads(row.result_json)
+    expired = False
+    for key in ("completion_token", "correction_completion_token"):
+        if result.get(key):
+            try:
+                jwt.decode(result[key], JWT_SECRET, algorithms=[JWT_ALGORITHM],
+                           audience="lgd-mission-completion", options={"require_exp": True})
+            except JWTError:
+                result.pop(key, None)
+                expired = True
+    return {"success": True, "snapshot": {"deliverable": row.deliverable,
+            "result": result, "validation_expired": expired,
+            "updated_at": row.updated_at.isoformat()}, "tokens_consumed": 0}
+
 
 
 class DynamicMissionCompleteIn(DynamicMissionReviewIn):

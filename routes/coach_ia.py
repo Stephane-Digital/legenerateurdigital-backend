@@ -907,6 +907,33 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
                                "status": "accepted", "content": excerpt,
                                "truncated": len(excerpt) < len(content)})
             remaining -= len(excerpt)
+        if active.get("module") == "lead_engine":
+            mode = active.get("work_mode")
+            key = active.get("reference_key")
+            exact = None
+            if mode in {"continuation", "revision"}:
+                exact = _load_accepted_lead_reference(db, uid, payload.mission_id, key or "")
+            elif mode not in {"creation", "continuation", "revision"}:
+                import unicodedata
+                wording = unicodedata.normalize("NFKD", " ".join(criteria).lower())
+                wording = "".join(c for c in wording if not unicodedata.combining(c))
+                if "suite" in wording and any(marker in wording for marker in ("texte deja accepte", "livrable deja accepte", "texte accepte")):
+                    verified = []
+                    for candidate_key in records:
+                        try:
+                            verified.append(_load_accepted_lead_reference(db, uid, payload.mission_id, candidate_key))
+                        except HTTPException as exc:
+                            if exc.status_code != 404:
+                                raise
+                    if len(verified) != 1:
+                        raise HTTPException(status_code=409, detail="Référence historique absente ou ambiguë.")
+                    exact = verified[0]
+                    mode = "continuation"
+            if exact:
+                references = [{"key": exact["reference_key"], "title": exact["title"],
+                               "status": "accepted", "content": exact["content"],
+                               "truncated": False, "work_mode": mode,
+                               "content_digest": exact["content_digest"]}]
         return active, json.dumps(active, ensure_ascii=False, sort_keys=True), references
 
     mission, fingerprint, references = load_active()

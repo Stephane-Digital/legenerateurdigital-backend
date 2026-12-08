@@ -15,6 +15,7 @@ class LeadMemoryCreate(BaseModel):
 
 
 class LeadGenerateRequest(BaseModel):
+    strategic_mission_id: Optional[str] = Field(default=None, min_length=64, max_length=64)
     goal: str = Field(..., min_length=1, max_length=120)
     brief: str = Field(..., min_length=1, max_length=12000)
     emotional_style: Optional[str] = Field(default="humain, authentique, expert")

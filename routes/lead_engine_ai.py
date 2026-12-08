@@ -168,10 +168,35 @@ def generate(
                 or mission.get("status") != "active" or mission.get("module") != "lead_engine"):
             raise HTTPException(status_code=409, detail="Mission stratégique inactive")
         mode = mission.get("work_mode")
+        reference_key = mission.get("reference_key") or ""
         if mode not in {"creation", "continuation", "revision"}:
-            raise HTTPException(status_code=409, detail="Mission historique sans mode de travail confirmé. Aucun débit.")
+            # Legacy missions: resolve only explicit continuation with a unique
+            # verified accepted artifact. Never mutate the signed mission.
+            import unicodedata
+            criteria = mission.get("validationCriteria") or []
+            wording = " ".join(str(c) for c in criteria)
+            wording = unicodedata.normalize("NFKD", wording.lower())
+            wording = "".join(c for c in wording if not unicodedata.combining(c))
+            if "suite" not in wording or not any(
+                    marker in wording for marker in ("texte deja accepte", "livrable deja accepte", "texte accepte")):
+                raise HTTPException(status_code=409, detail="Mission historique ambiguë : mode à confirmer. Aucun débit.")
+            records = (project.get("business_memory_v4") or {}).get("deliverables") or {}
+            candidates = []
+            for key in records:
+                try:
+                    candidate = _load_accepted_lead_reference(db, user_id, payload.strategic_mission_id, key)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                    continue
+                candidates.append(candidate)
+            if len(candidates) != 1:
+                raise HTTPException(status_code=409, detail="Référence historique absente ou ambiguë. Aucun débit.")
+            mode = "continuation"
+            reference_key = candidates[0]["reference_key"]
+            logging.getLogger("uvicorn.error").info("LGD_LEGACY_MISSION resolved_mode=continuation verified_references=1")
         if mode != "creation":
-            reference = _load_accepted_lead_reference(db, user_id, payload.strategic_mission_id, mission.get("reference_key") or "")
+            reference = _load_accepted_lead_reference(db, user_id, payload.strategic_mission_id, reference_key)
             instruction = "\n".join(str(mission.get(k) or "") for k in ("title", "objective", "brief", "expectedResult"))
 
     quota = get_or_create_quota(db, user_id, feature="global")

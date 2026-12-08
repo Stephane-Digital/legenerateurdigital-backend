@@ -243,6 +243,21 @@ def generate(
         # 502 = OpenAI / génération distante invalide, pas une erreur frontend.
         raise HTTPException(status_code=502, detail=f"LEAD_ENGINE_AI_ERROR: {exc}") from exc
 
+    if payload.strategic_mission_id:
+        current = db.query(CoachProfile).filter(CoachProfile.user_id == user_id).populate_existing().one_or_none()
+        latest = _parse_json(current.profile_json) if current is not None else {}
+        latest_form = (latest.get("coach_v2") or {}).get("context") or {}
+        if latest.get("alex_dynamic_mission_v1") != mission or latest_form.get("startedAtISO") != scope:
+            raise HTTPException(status_code=409, detail="Mission modifiée pendant la génération. Aucun débit.")
+        if reference:
+            fresh = _load_accepted_lead_reference(db, user_id, payload.strategic_mission_id, reference["reference_key"])
+            if fresh["content_digest"] != reference["content_digest"]:
+                raise HTTPException(status_code=409, detail="Référence modifiée. Aucun débit.")
+            if mode == "continuation":
+                content = reference["content"] + "\n\n" + content
+                if len(content) > 16000:
+                    raise HTTPException(status_code=422, detail="Livrable fusionné trop long. Aucun débit.")
+
     # Only the initial measured response is chargeable; internal retries are LGD costs.
     # Missing usage must not silently become an estimated user debit.
     if not usage_log or usage_log[0] <= 0:

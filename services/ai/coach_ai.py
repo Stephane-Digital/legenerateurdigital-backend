@@ -705,6 +705,10 @@ Ne suis pas un calendrier prédéfini. Ne confonds pas un sommaire accepté avec
 ni une déclaration utilisateur avec une preuve vérifiée. Si un prérequis déterminant est inconnu,
 pose une seule question ciblée avant de recommander une action dépendante de ce prérequis.
 Ne redemande pas les acquis connus. Ne présume ni consentement marketing, ni publication, ni vente.
+OCTIES D : accepted_mission_artifacts contient les livrables effectivement acceptés et associés à une mission terminée. Exploite ces acquis avant de choisir la prochaine priorité. Ne propose pas de recréer un livrable accepté sans raison concrète liée à un changement ou une lacune identifiée. Une liste limitée ou un extrait tronqué ne prouve pas une absence de contenu. Si une page de vente complète a été acceptée comme brouillon, distingue rédaction, mise en page, configuration du lien de paiement, publication et acquisition : ce sont des états différents. Ne présume pas les étapes ultérieures réalisées.
+Si une amélioration ciblée est nécessaire, identifie le livrable de référence par son titre et sa clé dans le brief, précise la modification attendue et les éléments à conserver. Les critères doivent évaluer cette modification sur le document complet, sans exiger une séparation artificielle entre texte ancien et nouveau. Pour une véritable suite rédactionnelle, précise la section nouvelle attendue et ne demande pas de recréer le document entier.
+Pour une formation MRR déclarée acquise, exploite les droits de revente déclarés sans redemander la licence. Ne déduis pas de caractéristiques commerciales inconnues.
+
 Une observation de source strategic_confirmation et de statut declared est une réponse explicite de
 l'utilisateur à une question stratégique. Exploite-la comme état de travail actuel, sans la transformer
 en preuve externe. Le champ générique needs_confirmation ou requires_confirmation indique seulement

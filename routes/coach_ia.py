@@ -1223,6 +1223,58 @@ def _strategic_layer_scope(db, uid, mission_id, lock=False):
     return scope, active
 
 
+def _load_accepted_lead_reference(db, uid, mission_id: str, reference_key: str):
+    """Read an exact accepted artifact from the current user's active project."""
+    import hashlib
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json
+
+    cp = db.query(CoachProfile).filter(CoachProfile.user_id == uid).populate_existing().one_or_none()
+    profile = _parse_json(cp.profile_json) if cp is not None else {}
+    project = profile.get("alex_business_project") or {}
+    form = (profile.get("coach_v2") or {}).get("context") or {}
+    active = profile.get("alex_dynamic_mission_v1")
+    scope = form.get("startedAtISO")
+    if (not scope or not project.get("offerDescription")
+            or project.get("offerDescription") != form.get("offerDescription")
+            or not isinstance(active, dict) or active.get("project_scope") != scope
+            or active.get("status") != "active" or active.get("id") != mission_id
+            or active.get("module") != "lead_engine"):
+        raise HTTPException(status_code=409, detail="Mission Lead Engine inactive")
+    memory = project.get("business_memory_v4") or {}
+    records = memory.get("deliverables") or {}
+    results = memory.get("mission_results") or {}
+    record = records.get(reference_key) if isinstance(records, dict) else None
+    outcome = results.get(reference_key) if isinstance(results, dict) else None
+    if (not isinstance(record, dict) or not isinstance(outcome, dict)
+            or record.get("project_scope") != scope or outcome.get("project_scope") != scope
+            or record.get("status") != "accepted" or record.get("requires_confirmation")
+            or record.get("source") != "dynamic_mission_review"
+            or outcome.get("source") != "dynamic_mission_review"
+            or outcome.get("status") != "completed" or outcome.get("deliverable_key") != reference_key
+            or not record.get("mission_id") or record.get("mission_id") == mission_id
+            or reference_key != "dynamic_" + str(record.get("mission_id"))):
+        raise HTTPException(status_code=404, detail="Livrable accepté introuvable")
+    content = record.get("content")
+    if not isinstance(content, str) or not content.strip() or len(content) > 16000:
+        raise HTTPException(status_code=409, detail="Livrable de référence invalide")
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    if digest != record.get("content_digest"):
+        raise HTTPException(status_code=409, detail="Intégrité du livrable non confirmée")
+    return {"mission_id": mission_id, "project_scope": scope, "reference_key": reference_key,
+            "title": record.get("title"), "content": content, "content_digest": digest,
+            "source_mission_id": record.get("mission_id"), "tokens_consumed": 0}
+
+
+@router.get("/strategic-mission/accepted-reference")
+def get_strategic_accepted_reference(mission_id: str, reference_key: str,
+                                     current_user=Depends(get_current_user),
+                                     db: Session = Depends(get_db)):
+    if len(mission_id) != 64 or len(reference_key) > 200 or not reference_key:
+        raise HTTPException(status_code=422, detail="Référence invalide")
+    return _load_accepted_lead_reference(db, _current_user_id(current_user), mission_id, reference_key)
+
+
 def _encode_strategic_canvas(canvas):
     import json
     if not canvas.layers or len(canvas.layers) > 500:

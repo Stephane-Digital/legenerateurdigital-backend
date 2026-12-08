@@ -679,6 +679,31 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
         context = {"project": {k: form[k] for k in fields if k in form},
                    "resources": obj(project.get("businessResourcesV3")),
                    "acquis": view}
+        # OCTIES D: explicit accepted artifacts, joined to completed mission evidence.
+        memory = obj(project.get("business_memory_v4"))
+        records = obj(memory.get("deliverables"))
+        results = obj(memory.get("mission_results"))
+        accepted = []
+        for key, record in records.items():
+            record = obj(record)
+            outcome = obj(results.get(key))
+            content = record.get("content")
+            if (record.get("project_scope") != scope or record.get("status") != "accepted"
+                    or record.get("source") != "dynamic_mission_review"
+                    or outcome.get("project_scope") != scope or outcome.get("status") != "completed"
+                    or outcome.get("deliverable_key") != key or not isinstance(content, str)
+                    or hashlib.sha256(content.encode()).hexdigest() != record.get("content_digest")):
+                continue
+            accepted.append({"key": key, "title": str(record.get("title") or "")[:180],
+                             "recorded_at": str(record.get("recorded_at") or ""),
+                             "summary": str(outcome.get("summary") or "")[:600],
+                             "excerpt": content[:1000], "excerpt_truncated": len(content) > 1000,
+                             "content_digest": record["content_digest"]})
+        accepted.sort(key=lambda item: (item["recorded_at"], item["key"]), reverse=True)
+        context["accepted_mission_artifacts"] = [
+            {k: v for k, v in item.items() if k != "excerpt" or index < 3}
+            for index, item in enumerate(accepted[:6])]
+        context["accepted_mission_count"] = len(accepted)
         # Prefer exact declared daily availability; legacy context uses minute buckets.
         minutes = context["resources"].get("dailyMinutes")
         if type(minutes) is not int or minutes <= 0:
@@ -690,6 +715,10 @@ def strategic_decision(current_user=Depends(get_current_user), db: Session = Dep
             for observation in item.get("observations", []):
                 observation["content"] = str(observation.get("content") or "")[:900]
         encoded = json.dumps(context, ensure_ascii=False, sort_keys=True)
+        if len(encoded) > 24000:
+            for artifact in context["accepted_mission_artifacts"]:
+                artifact.pop("excerpt", None)
+            encoded = json.dumps(context, ensure_ascii=False, sort_keys=True)
         if len(encoded) > 24000:
             raise HTTPException(status_code=422, detail="Contexte stratégique trop volumineux")
         return scope, encoded, context, cp, profile

@@ -150,6 +150,29 @@ def generate(
     current_user=Depends(get_current_user),
 ):
     user_id = _user_id(current_user)
+    mode = "creation"
+    reference = None
+    instruction = None
+    if payload.strategic_mission_id:
+        from models.coach_profile_model import CoachProfile
+        from services.alex_conversation_service import _parse_json
+        from routes.coach_ia import _load_accepted_lead_reference
+        cp = db.query(CoachProfile).filter(CoachProfile.user_id == user_id).populate_existing().one_or_none()
+        profile = _parse_json(cp.profile_json) if cp is not None else {}
+        mission = profile.get("alex_dynamic_mission_v1") or {}
+        form = (profile.get("coach_v2") or {}).get("context") or {}
+        project = profile.get("alex_business_project") or {}
+        scope = form.get("startedAtISO")
+        if (not scope or not project.get("offerDescription") or project.get("offerDescription") != form.get("offerDescription")
+                or mission.get("id") != payload.strategic_mission_id or mission.get("project_scope") != scope
+                or mission.get("status") != "active" or mission.get("module") != "lead_engine"):
+            raise HTTPException(status_code=409, detail="Mission stratégique inactive")
+        mode = mission.get("work_mode")
+        if mode not in {"creation", "continuation", "revision"}:
+            raise HTTPException(status_code=409, detail="Mission historique sans mode de travail confirmé. Aucun débit.")
+        if mode != "creation":
+            reference = _load_accepted_lead_reference(db, user_id, payload.strategic_mission_id, mission.get("reference_key") or "")
+            instruction = "\n".join(str(mission.get(k) or "") for k in ("title", "objective", "brief", "expectedResult"))
 
     quota = get_or_create_quota(db, user_id, feature="global")
     snap = _quota_snapshot(quota)
@@ -211,6 +234,9 @@ def generate(
             cta_url=payload.cta_url,
             page_type=payload.page_type,
             usage_log=usage_log,
+            strategic_mode=mode,
+            accepted_reference=reference["content"] if reference else None,
+            strategic_instruction=instruction,
         )
     except Exception as exc:
         logging.getLogger("uvicorn.error").warning("LGD_LEAD_ACCOUNTING outcome=failed provider_tokens=%s user_tokens=0 attempts=%s", sum(usage_log), len(usage_log))
@@ -259,6 +285,8 @@ def generate(
 
     return {
         "content": content,
+        "strategic_mode": mode,
+        "reference_key": reference["reference_key"] if reference else None,
         "memory_items_used": len(serialized_memories),
         "tokens_consumed": charged_tokens,
         "quota": _quota_snapshot(updated_quota),

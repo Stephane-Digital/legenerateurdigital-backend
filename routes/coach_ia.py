@@ -1120,6 +1120,35 @@ def adopt_strategic_correction(payload: StrategicCorrectionAdoptIn,
     if row is None or row.fingerprint != fingerprint:
         raise HTTPException(status_code=409, detail="Evaluation indisponible")
     result = json.loads(row.result_json)
+    # Partial adoption is a server-owned draft transition, never a certification.
+    if result.get("correction_status") == "partial_preview":
+        candidate = result.get("partial_corrected_deliverable")
+        checks = result.get("partial_correction_checks") or []
+        if (result.get("source") != "openai" or not result.get("success")
+                or not isinstance(candidate, str) or not candidate.strip()
+                or candidate != payload.deliverable.strip()
+                or not checks or [c.get("criterion") for c in checks] != active.get("validationCriteria")
+                or not any(c.get("status") != "met" for c in checks)):
+            raise HTTPException(status_code=409, detail="Correction partielle obsolète")
+        if not result.get("partial_correction_adopted"):
+            result["original_review_checks"] = result.get("checks")
+            result["original_review_summary"] = result.get("summary")
+            result["checks"] = checks
+            result["summary"] = result.get("partial_correction_summary") or ""
+            result["partial_correction_adopted"] = True
+            result["correction_adopted"] = True
+            result["correction_requires_adoption"] = False
+            result["corrected_deliverable"] = candidate
+            result["eligible"] = False
+            result.pop("completion_token", None)
+            result.pop("correction_completion_token", None)
+            row.result_json = json.dumps(result, ensure_ascii=False)
+            row.updated_at = func.now()
+            db.commit()
+        return {"success": True, "mission_id": payload.mission_id,
+                "project_scope": scope, "correction_adopted": True,
+                "partial_correction_adopted": True, "eligible": False,
+                "tokens_consumed": 0}
     corrected = result.get("corrected_deliverable")
     checks = result.get("checks") or []
     if (result.get("source") != "openai" or not result.get("success")

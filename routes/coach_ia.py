@@ -1030,10 +1030,63 @@ def get_strategic_review_snapshot(current_user=Depends(get_current_user),
             except JWTError:
                 result.pop(key, None)
                 expired = True
-    return {"success": True, "snapshot": {"deliverable": row.deliverable,
+    return {"success": True, "snapshot": {"deliverable": result.get("corrected_deliverable") if result.get("correction_adopted") else row.deliverable,
+            "original_deliverable": row.deliverable,
             "result": result, "validation_expired": expired,
             "updated_at": row.updated_at.isoformat()}, "tokens_consumed": 0}
 
+
+
+class StrategicCorrectionAdoptIn(DynamicMissionReviewIn):
+    confirm: bool = False
+
+
+@router.post("/strategic-mission/adopt-correction")
+def adopt_strategic_correction(payload: StrategicCorrectionAdoptIn,
+                               current_user=Depends(get_current_user),
+                               db: Session = Depends(get_db)):
+    """Persist explicit adoption of the exact server-reviewed correction."""
+    import json
+    import hashlib
+    from models.coach_profile_model import CoachProfile
+    from services.alex_conversation_service import _parse_json
+    uid = _current_user_id(current_user)
+    if not payload.confirm:
+        raise HTTPException(status_code=422, detail="Confirmation explicite requise")
+    cp = db.query(CoachProfile).filter(CoachProfile.user_id == uid).with_for_update().one_or_none()
+    profile = _parse_json(cp.profile_json) if cp is not None else {}
+    project = profile.get("alex_business_project") or {}
+    form = (profile.get("coach_v2") or {}).get("context") or {}
+    active = profile.get("alex_dynamic_mission_v1")
+    scope = form.get("startedAtISO")
+    if (not scope or not project.get("offerDescription")
+            or project.get("offerDescription") != form.get("offerDescription")
+            or not isinstance(active, dict) or active.get("project_scope") != scope
+            or active.get("status") != "active" or active.get("id") != payload.mission_id):
+        raise HTTPException(status_code=409, detail="Mission inactive")
+    row = db.query(StrategicReviewSnapshot).filter_by(
+        user_id=uid, project_scope=scope, mission_id=payload.mission_id).with_for_update().one_or_none()
+    fingerprint = hashlib.sha256(json.dumps(active, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if row is None or row.fingerprint != fingerprint:
+        raise HTTPException(status_code=409, detail="Evaluation indisponible")
+    result = json.loads(row.result_json)
+    corrected = result.get("corrected_deliverable")
+    checks = result.get("checks") or []
+    if (result.get("source") != "openai" or not result.get("success")
+            or not isinstance(corrected, str) or corrected != payload.deliverable.strip()
+            or not checks or any(c.get("status") != "met" for c in checks)
+            or not result.get("correction_completion_token")):
+        raise HTTPException(status_code=409, detail="Correction non conforme ou obsolète")
+    if not result.get("correction_adopted"):
+        result["correction_adopted"] = True
+        result["correction_requires_adoption"] = False
+        result["eligible"] = True
+        result["completion_token"] = result["correction_completion_token"]
+        row.result_json = json.dumps(result, ensure_ascii=False)
+        row.updated_at = func.now()
+        db.commit()
+    return {"success": True, "mission_id": payload.mission_id,
+            "project_scope": scope, "correction_adopted": True, "tokens_consumed": 0}
 
 
 class DynamicMissionCompleteIn(DynamicMissionReviewIn):

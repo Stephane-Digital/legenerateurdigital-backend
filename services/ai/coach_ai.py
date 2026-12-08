@@ -881,6 +881,11 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
             str(mission.get("title") or "") + " " + str(mission.get("objective") or "")
         ).lower()
         effective_criteria = _sales_review_criteria(mission)
+        continuation = next((r for r in (accepted_references or []) if r.get("work_mode") == "continuation"), None)
+        if continuation:
+            prefix = continuation["content"] + "\n\n"
+            if not deliverable.startswith(prefix) or not deliverable[len(prefix):].strip():
+                return {"success": False, "error": "continuation_reference_mismatch"}
         review_mission = {**mission, "validationCriteria": effective_criteria}
         sales_rules = (
             " Pour une page de vente, distingue le texte public du dossier interne. "
@@ -929,6 +934,8 @@ def review_dynamic_mission(mission: Dict[str, Any], deliverable: str, accepted_r
                     "Le résumé ne doit pas contredire les statuts des critères. Retourne uniquement un JSON "
                     "avec checks (liste) et summary (conseils ciblés en français)."
                     + sales_rules
+                    + (" En continuation, la référence intégrale doit être le préfixe exact du livrable fusionné, suivi de deux sauts de ligne et d'une suite non vide. Évalue la suite et sa cohérence, sans exiger la réécriture du préfixe accepté. "
+                       if any(r.get("work_mode") == "continuation" for r in (accepted_references or [])) else "")
                 )},
                 {"role": "user", "content": json.dumps({"mission": review_mission, "numbered_criteria": [{"criterion_index": n, "criterion": c} for n, c in enumerate(effective_criteria, 1)], "deliverable": deliverable, "accepted_references": accepted_references or []}, ensure_ascii=False)},
             ],

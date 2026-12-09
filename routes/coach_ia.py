@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 import logging
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -198,6 +198,34 @@ def get_my_conversation(
     """Historique privé, lié uniquement à l'utilisateur authentifié."""
     user_id = _current_user_id(current_user)
     return {"messages": list_conversation(db, user_id), "limit": 20}
+
+
+@router.get("/conversation/archive")
+def get_my_conversation_archive(
+    before: Optional[int] = Query(None, ge=1),
+    limit: int = Query(20, ge=1, le=50),
+    q: str = Query("", max_length=200),
+    current_user=Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """Private, paginated archive; literal text search without AI calls."""
+    from services.alex_conversation_service import AlexConversationArchive, _archive_messages
+    from models.coach_profile_model import CoachProfile
+    from services.coach_profile_service import get_or_create
+    user_id = _current_user_id(current_user)
+    get_or_create(db, user_id)
+    db.query(CoachProfile).filter(CoachProfile.user_id == user_id).populate_existing().with_for_update().one()
+    _archive_messages(db, user_id, list_conversation(db, user_id))
+    db.commit()
+    query = db.query(AlexConversationArchive).filter(AlexConversationArchive.user_id == user_id)
+    if before is not None:
+        query = query.filter(AlexConversationArchive.id < before)
+    if q.strip():
+        query = query.filter(AlexConversationArchive.content.icontains(q.strip(), autoescape=True))
+    rows = query.order_by(AlexConversationArchive.id.desc()).limit(limit + 1).all()
+    page = rows[:limit]
+    return {"messages": [{"id": row.message_id, "role": row.role, "content": row.content,
+                          "created_at": row.created_at} for row in page],
+            "next_cursor": page[-1].id if len(rows) > limit else None}
 
 
 @router.delete("/conversation")

@@ -26,6 +26,7 @@ from routes.social_posts import router as social_posts_router
 from routes.social_logs import router as social_logs_router
 from routes.guides import router as guides_router
 from routes.library import router as library_router
+from routes.business_assets import router as business_assets_router
 from routes.campaigns import router as campaigns_router
 from routes.email_campaigns import router as email_campaigns_router
 from routes.content_history import router as content_history_router
@@ -164,6 +165,7 @@ app.include_router(social_posts_router)
 app.include_router(social_logs_router)
 app.include_router(guides_router)
 app.include_router(library_router)
+app.include_router(business_assets_router)
 app.include_router(campaigns_router)
 app.include_router(email_campaigns_router)
 app.include_router(content_history_router)

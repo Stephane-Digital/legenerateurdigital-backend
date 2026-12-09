@@ -11,10 +11,33 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 from uuid import uuid4
 
+from sqlalchemy import Column, Integer, String, Text, ForeignKey, UniqueConstraint
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
+from database import Base
 
 from models.coach_profile_model import CoachProfile
 from services.coach_profile_service import get_or_create
+
+class AlexConversationArchive(Base):
+    __tablename__ = "alex_conversation_archive"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    message_id = Column(String(80), nullable=False)
+    role = Column(String(16), nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(String(40), nullable=False)
+    __table_args__ = (UniqueConstraint("user_id", "message_id", name="uq_alex_archive_user_message"),)
+
+
+def _archive_messages(db: Session, user_id: int, messages: List[Dict[str, str]]) -> None:
+    if not messages:
+        return
+    rows = [{"user_id": int(user_id), "message_id": m["id"], "role": m["role"],
+             "content": m["content"], "created_at": m["created_at"]} for m in messages]
+    db.execute(insert(AlexConversationArchive).values(rows).on_conflict_do_nothing(
+        index_elements=["user_id", "message_id"]))
+
 
 MEMORY_KEY = "alex_conversation_v1"
 MAX_MESSAGES = 20  # Dix échanges au maximum ; les plus anciens sont évincés.
@@ -117,10 +140,11 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
     now = datetime.now(timezone.utc).isoformat()
     # Recover before the bounded history evicts its oldest exchange.
     recover_scoped_acquis(profile)
-    stored = (existing + [
+    new_messages = [
         {"id": uuid4().hex, "role": "user", "content": user_text, "created_at": now},
         {"id": uuid4().hex, "role": "assistant", "content": assistant_text, "created_at": now},
-    ])[-MAX_MESSAGES:]
+    ]
+    stored = (existing + new_messages)[-MAX_MESSAGES:]
     raw = profile.get(MEMORY_KEY)
     raw = raw if isinstance(raw, dict) else {}
     snapshot_now = profile.get("coach_v2")
@@ -130,6 +154,10 @@ def append_exchange(db: Session, user_id: int, message: str, answer: str, *, pro
         # A response generated before a project switch must not enter the new project.
         db.rollback()
         return existing
+    # Archive before eviction in the same transaction as the profile.
+    archive_new = [dict(new_messages[0], content=message.replace("\x00", " ")),
+                   dict(new_messages[1], content=answer.replace("\x00", " "))]
+    _archive_messages(db, user_id, existing + archive_new)
     # Commercial reference exchanges must never move a business boundary.
     project_changed = bool(project_changed and not commercial)
     progress = update_progress(raw.get("progress"), user_text, assistant_text, project_changed=project_changed, commercial=commercial)
@@ -214,12 +242,13 @@ def clear_conversation(db: Session, user_id: int) -> None:
     get_or_create(db, user_id)
     cp = db.query(CoachProfile).filter(CoachProfile.user_id == int(user_id)).with_for_update().one()
     profile = _parse_json(cp.profile_json)
+    db.query(AlexConversationArchive).filter(AlexConversationArchive.user_id == int(user_id)).delete(synchronize_session=False)
     if MEMORY_KEY in profile:
         del profile[MEMORY_KEY]
         cp.profile_json = json.dumps(profile, ensure_ascii=False)
         cp.updated_at = datetime.utcnow()
         db.add(cp)
-        db.commit()
+    db.commit()
 
 # S3.C.4.7.D: bounded evidence, not inferred task completion.
 def update_progress(previous: Any, message: str, answer: str, *, project_changed: bool = False, commercial: bool = False) -> List[Dict[str, str]]:

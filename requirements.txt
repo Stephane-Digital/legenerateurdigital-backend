@@ -46,3 +46,6 @@ python-docx==1.1.2
 nodeenv==1.9.1
 
 resend
+
+# --- Private Business object storage ---
+boto3==1.35.99

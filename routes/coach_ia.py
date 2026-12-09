@@ -220,7 +220,19 @@ def get_my_conversation_archive(
     if before is not None:
         query = query.filter(AlexConversationArchive.id < before)
     if q.strip():
-        query = query.filter(AlexConversationArchive.content.icontains(q.strip(), autoescape=True))
+        from sqlalchemy import func
+        import unicodedata
+        # PostgreSQL translate avoids requiring the optional unaccent extension.
+        accents = "àâäáãåçéèêëíìîïñóòôöõúùûüýÿ"
+        plain =   "aaaaaaceeeeiiiinooooouuuuyy"
+        normalized = "".join(ch for ch in unicodedata.normalize("NFD", q.strip().lower())
+                             if not unicodedata.combining(ch))
+        normalized = normalized.translate(str.maketrans(accents, plain))
+        normalized = "".join(normalized.split())
+        content = func.translate(func.lower(AlexConversationArchive.content), accents, plain)
+        content = func.regexp_replace(content, r"[[:space:]\u00a0\u202f]+", "", "g")
+        if normalized:
+            query = query.filter(content.contains(normalized, autoescape=True))
     rows = query.order_by(AlexConversationArchive.id.desc()).limit(limit + 1).all()
     page = rows[:limit]
     return {"messages": [{"id": row.message_id, "role": row.role, "content": row.content,

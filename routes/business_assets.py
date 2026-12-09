@@ -33,6 +33,7 @@ def owner(user):
 
 
 def schema(db):
+    db.execute(text("SELECT pg_advisory_xact_lock(731032, 0)"))
     db.execute(text("""
         CREATE TABLE IF NOT EXISTS business_assets (
             id UUID PRIMARY KEY, user_id BIGINT NOT NULL,
@@ -43,6 +44,7 @@ def schema(db):
             created_at TIMESTAMPTZ NOT NULL DEFAULT now()
         )
     """))
+    db.execute(text("CREATE INDEX IF NOT EXISTS ix_business_assets_owner ON business_assets (user_id, created_at)"))
     db.commit()
 
 

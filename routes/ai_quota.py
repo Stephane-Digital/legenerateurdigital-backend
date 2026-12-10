@@ -1,10 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
 from database import get_db
 from routes.auth import get_current_user
 from services.ai_quota_service import get_or_create_quota, update_quota
-from services.user_entitlements import get_effective_plan
+from services.user_entitlements import get_effective_plan, get_plan_state
+from services.ai_quota_service import (
+    _query_quota, _get_limit, _get_used, _get_plan, _today_key,
+    _default_limit_for_plan, _daily_limit_for_plan, _next_midnight_utc,
+)
 
 router = APIRouter(prefix="/ai-quota", tags=["AI Quota"])
 
@@ -271,3 +275,94 @@ def consume_quota(amount: int, db: Session = Depends(get_db), user=Depends(get_c
         fallback = _fallback_quota(user, _effective_plan_key(db, user))
         fallback["message"] = "Quota mis à jour"
         return fallback
+
+
+# TER.2 — Read-only surveillance; never use the legacy display fallback.
+def _business_level(remaining: int) -> str:
+    if remaining <= 0:
+        return "standby"
+    if remaining <= 5_000:
+        return "eco"
+    if remaining <= 20_000:
+        return "vigilance"
+    return "active"
+
+
+def _surveillance_snapshot(db: Session, user):
+    uid = _user_id(user)
+    quota = _query_quota(db, uid, "global")
+    if quota is None:
+        raise HTTPException(status_code=503, detail="Quota status unavailable")
+    state = get_plan_state(db, user_id=uid, base_plan=_get_plan(quota))
+    base = state["base_plan"]
+    effective = state["effective_plan"]
+    # Do not advertise capacity that the stored bucket does not yet have.
+    limit = min(_get_limit(quota), _default_limit_for_plan(effective))
+    used = _get_used(quota)
+    day = _today_key()
+    daily = _query_quota(db, uid, "global_daily:" + day)
+    if day != _today_key():
+        raise HTTPException(status_code=503, detail="Quota status refreshing")
+    daily_limit = _daily_limit_for_plan(effective, limit)
+    daily_used = _get_used(daily) if daily is not None else 0
+    if min(limit, used, daily_limit, daily_used) < 0:
+        raise HTTPException(status_code=503, detail="Quota status unavailable")
+    monthly_remaining = max(0, limit - used)
+    daily_remaining = max(0, daily_limit - daily_used)
+    available = min(monthly_remaining, daily_remaining)
+    inactive = base == "canceled" or effective == "canceled"
+    if inactive:
+        available = 0
+    scope = "subscription" if inactive else (
+        "monthly" if monthly_remaining <= daily_remaining else "daily"
+    )
+    # A full trial day starts at 20k: do not show a warning before any usage.
+    monthly_level = _business_level(monthly_remaining)
+    daily_level = _business_level(daily_remaining) if daily_used else (
+        "standby" if daily_remaining == 0 else "active"
+    )
+    level = _business_level(available)
+    if available > 0 and daily_used == 0 and scope == "daily":
+        level = monthly_level
+    order = ("azur", "essentiel", "pro", "ultime")
+    next_plan = None
+    if not inactive and base in order and effective in order:
+        index = max(order.index(base), order.index(effective)) + 1
+        if index < len(order):
+            next_plan = order[index]
+    return {
+        "user_id": uid,
+        "base_plan": base,
+        "effective_plan": effective,
+        "temporary_active": state["temporary_active"],
+        "temporary_until": state["temporary_until"],
+        "monthly_limit": limit,
+        "monthly_used": used,
+        "monthly_remaining": monthly_remaining,
+        "daily_limit": daily_limit,
+        "daily_used": daily_used,
+        "daily_remaining": daily_remaining,
+        "available": available,
+        "level": level,
+        "monthly_level": monthly_level,
+        "daily_level": daily_level,
+        "limiting_scope": scope,
+        "subscription_inactive": inactive,
+        "next_plan": next_plan,
+        "daily_key": day,
+        "daily_reset_at": _next_midnight_utc().isoformat(),
+        "monthly_reset_at": quota.reset_at.isoformat() if quota.reset_at else None,
+        "generation_available": available > 0,
+    }
+
+
+@router.get("/status")
+def get_quota_status(response: Response, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return _surveillance_snapshot(db, user)
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Quota status unavailable")

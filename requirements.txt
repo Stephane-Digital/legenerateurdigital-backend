@@ -49,3 +49,6 @@ resend
 
 # --- Private Business object storage ---
 boto3==1.35.99
+
+# Local PDF text extraction
+pypdf==6.10.2

@@ -1,5 +1,6 @@
 """Private Business assets, independent of legacy library."""
 import hashlib
+import json
 import logging
 from uuid import UUID, uuid4
 from urllib.parse import quote
@@ -19,6 +20,7 @@ log = logging.getLogger("uvicorn.error")
 MAX_FILE = 10 * 1024 * 1024
 MAX_ACCOUNT = 100 * 1024 * 1024
 MAX_COUNT = 200
+EXTRACTOR_VERSION = 1
 FIELDS = "id, project_scope, filename, size_bytes, sha256, state, created_at"
 
 
@@ -45,6 +47,15 @@ def schema(db):
         )
     """))
     db.execute(text("CREATE INDEX IF NOT EXISTS ix_business_assets_owner ON business_assets (user_id, created_at)"))
+    db.execute(text("""
+        CREATE TABLE IF NOT EXISTS business_document_memory (
+            asset_id UUID PRIMARY KEY REFERENCES business_assets(id) ON DELETE CASCADE,
+            source_sha256 TEXT NOT NULL,
+            extractor_version INTEGER NOT NULL,
+            result JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+    """))
     db.commit()
 
 
@@ -172,6 +183,8 @@ def delete_asset(asset_id: UUID, db: Session = Depends(get_db),
     try:
         db.execute(text("UPDATE business_assets SET state='deleting' WHERE id=:id AND user_id=:uid"),
                    {"id": str(asset_id), "uid": uid})
+        db.execute(text("DELETE FROM business_document_memory WHERE asset_id=:id"),
+                   {"id": str(asset_id)})
         db.commit()
         lookup(db, uid, asset_id, True)
         client, bucket = _client()
@@ -200,6 +213,20 @@ def extract_asset(asset_id: UUID, db: Session = Depends(get_db),
         raise HTTPException(404, "Fichier introuvable")
     if row["state"] != "ready":
         raise HTTPException(409, "Fichier indisponible")
+    cached = db.execute(text("""
+        SELECT m.result FROM business_document_memory m
+        JOIN business_assets a ON a.id=m.asset_id
+        WHERE a.id=:id AND a.user_id=:uid AND a.project_scope=:scope
+          AND a.state='ready' AND m.source_sha256=a.sha256
+          AND m.extractor_version=:version
+    """), {"id": str(asset_id), "uid": uid, "scope": scope,
+           "version": EXTRACTOR_VERSION}).scalar_one_or_none()
+    if cached is not None:
+        db.commit()
+        from fastapi.responses import JSONResponse
+        return JSONResponse({**cached, "asset_id": str(asset_id), "sha256": row["sha256"],
+                             "memory_hit": True},
+                            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
     try:
         client, bucket = _client()
         body = client.get_object(Bucket=bucket, Key=asset_key(uid, asset_id))["Body"]
@@ -216,7 +243,16 @@ def extract_asset(asset_id: UUID, db: Session = Depends(get_db),
     except ExtractionError as exc:
         db.rollback()
         raise HTTPException(422, str(exc)) from None
+    db.execute(text("""
+        INSERT INTO business_document_memory (asset_id,source_sha256,extractor_version,result)
+        VALUES (:id,:digest,:version,CAST(:result AS JSONB))
+        ON CONFLICT (asset_id) DO UPDATE SET source_sha256=EXCLUDED.source_sha256,
+            extractor_version=EXCLUDED.extractor_version, result=EXCLUDED.result,
+            created_at=now()
+    """), {"id": str(asset_id), "digest": row["sha256"], "version": EXTRACTOR_VERSION,
+           "result": json.dumps(result, ensure_ascii=True)})
     db.commit()
     from fastapi.responses import JSONResponse
-    return JSONResponse({**result, "asset_id": str(asset_id), "sha256": row["sha256"]},
+    return JSONResponse({**result, "asset_id": str(asset_id), "sha256": row["sha256"],
+                         "memory_hit": False},
                         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})

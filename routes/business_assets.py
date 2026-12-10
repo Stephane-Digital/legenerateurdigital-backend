@@ -185,3 +185,38 @@ def delete_asset(asset_id: UUID, db: Session = Depends(get_db),
         raise
     except Exception as exc:
         unavailable(db, exc)
+
+
+@router.post("/{asset_id}/extract")
+def extract_asset(asset_id: UUID, db: Session = Depends(get_db),
+                  user=Depends(get_current_user)):
+    from services.business_document_extraction import extract_document, ExtractionError
+    uid = owner(user)
+    schema(db)
+    profile = read_profile(db, uid)
+    scope = ((profile.get("coach_v2") or {}).get("context") or {}).get("startedAtISO")
+    row = lookup(db, uid, asset_id, True)
+    if not scope or row["project_scope"] != scope:
+        raise HTTPException(404, "Fichier introuvable")
+    if row["state"] != "ready":
+        raise HTTPException(409, "Fichier indisponible")
+    try:
+        client, bucket = _client()
+        body = client.get_object(Bucket=bucket, Key=asset_key(uid, asset_id))["Body"]
+        try:
+            payload = body.read(MAX_FILE + 1)
+        finally:
+            body.close()
+        if len(payload) != row["size_bytes"] or hashlib.sha256(payload).hexdigest() != row["sha256"]:
+            raise RuntimeError("Integrity check failed")
+    except Exception as exc:
+        unavailable(db, exc)
+    try:
+        result = extract_document(row["filename"], payload)
+    except ExtractionError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    db.commit()
+    from fastapi.responses import JSONResponse
+    return JSONResponse({**result, "asset_id": str(asset_id), "sha256": row["sha256"]},
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})

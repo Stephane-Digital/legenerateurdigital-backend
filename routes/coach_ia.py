@@ -535,6 +535,28 @@ def chat(
     local_reply = _local_consultation(payload.message, coach_context, q) if payload.conversation_mode and not is_commercial else None
     if payload.conversation_mode and not is_commercial and not project_changed and local_reply is None:
         local_reply = _declared_mission_kpi(db, user_id, payload.message, snapshot)
+    # Explicit document use only; no automatic transfer of private files.
+    document_context = []
+    if (payload.conversation_mode and not is_commercial and local_reply is None
+            and isinstance(form, dict)
+            and payload.message.strip().lower().startswith("avec mes documents business :")):
+        import os
+        if os.getenv("LGD_COACH_DOCUMENT_CONTEXT", "").strip() == "1":
+            try:
+                from services.business_document_context import select_document_context
+                document_context = select_document_context(
+                    db, user_id, form.get("startedAtISO"),
+                    payload.message.strip().split(":", 1)[1]
+                )
+            except Exception as exc:
+                logger.warning("LGD_DOCUMENT_CONTEXT unavailable type=%s", type(exc).__name__)
+            if document_context:
+                coach_context["alex_document_context"] = document_context
+            logging.getLogger("uvicorn.error").info(
+                "LGD_DOCUMENT_CONTEXT selected=%s chars=%s",
+                len(document_context),
+                sum(len(d["filename"]) + len(d["excerpt"]) for d in document_context),
+            )
     if is_commercial or local_reply is not None:
         reserved_tokens = 0
         reserved_quota = q
@@ -594,7 +616,7 @@ def chat(
     saved_messages = None
     if payload.conversation_mode and reply and isinstance(result, dict) and result.get("source") in ("openai", "lgd_commercial_reference", "lgd_local_consultation"):
         try:
-            saved_messages = append_exchange(db, user_id, payload.message, reply, project_changed=project_changed, commercial=is_commercial, active_project=coach_context["alex_business_project"] if not is_commercial else None, memory_candidates=result.get("memory_candidates") if result.get("source") == "openai" else None)
+            saved_messages = append_exchange(db, user_id, payload.message, reply, project_changed=project_changed, commercial=is_commercial, active_project=coach_context["alex_business_project"] if not is_commercial else None, memory_candidates=result.get("memory_candidates") if result.get("source") == "openai" and not document_context else None)
             memory_saved = True
         except Exception:
             db.rollback()

@@ -11,7 +11,7 @@ from routes.auth import get_current_user
 from services.ai.coach_ai import generate_coach_reply, generate_live_strategist, coach_output_limit
 from services.ai.alex_project_intelligence import detect_explicit_project, explicit_project_switch
 from services.ai.alex_lgd_commercial import commercial_question, commercial_reply
-from services.ai_quota_service import get_or_create_quota, update_quota
+from services.ai_quota_service import get_or_create_quota, update_quota, reserve_coach_quota, settle_coach_quota
 from services.alex_conversation_service import (
     MAX_USER_CHARS, append_exchange, clear_conversation, list_conversation, recent_history, progress_context,
 )
@@ -557,6 +557,7 @@ def chat(
                 len(document_context),
                 sum(len(d["filename"]) + len(d["excerpt"]) for d in document_context),
             )
+    reservation = None
     if is_commercial or local_reply is not None:
         reserved_tokens = 0
         reserved_quota = q
@@ -571,15 +572,16 @@ def chat(
         output_extra = max(0, coach_output_limit(payload.message, "conversation" if payload.conversation_mode else "action") - 900)
         reserved_tokens = max(1_200, min(_estimate_tokens(estimated_input) + 1_800, 5_000)) + output_extra
         try:
-            reserved_quota = update_quota(db, user_id, reserved_tokens, feature="global")
+            reservation = reserve_coach_quota(db, user_id, reserved_tokens)
+            reserved_quota = reservation["global"] if reservation is not None else None
         except Exception:
+            db.rollback()
             logger.exception("Echec du debit des quotas Coach Chat")
             raise
         if reserved_quota is None:
+            db.rollback()
             raise HTTPException(status_code=402, detail="Quota IA atteint")
 
-    if project_intent and not is_commercial and not payload.conversation_mode:
-        _write_project_intent_if_needed(db, user_id, project_intent)
 
     # Generate response (provider usage may be included)
     if local_reply is not None:
@@ -609,8 +611,32 @@ def chat(
     else:
         reply = str(result).strip()
 
-    if tokens <= 0:
-        tokens = reserved_tokens
+    charged_tokens = 0
+    if reservation is not None:
+        source = result.get("source") if isinstance(result, dict) else None
+        measured = (result.get("usage") or {}).get("total_tokens") if isinstance(result, dict) else None
+        if source == "openai" and (type(measured) is not int or measured <= 0 or not reply):
+            db.rollback()
+            logging.getLogger("uvicorn.error").warning("LGD_COACH_ACCOUNTING outcome=missing_usage user_tokens=0")
+            raise HTTPException(status_code=502, detail="Consommation IA non vérifiable. Aucun token débité.")
+        charged_tokens = measured if source == "openai" else 0
+        try:
+            reserved_quota = settle_coach_quota(db, reservation, charged_tokens)
+            db.commit()
+        except ValueError:
+            db.rollback()
+            raise HTTPException(status_code=402, detail="Quota insuffisant pour la consommation réelle. Aucun token débité.")
+        except Exception:
+            db.rollback()
+            logger.exception("Coach quota settlement failed")
+            raise
+        logging.getLogger("uvicorn.error").info(
+            "LGD_COACH_ACCOUNTING source=%s reserved_tokens=%s provider_tokens=%s user_tokens=%s adjustment=%s",
+            source, reserved_tokens, measured, charged_tokens, charged_tokens - reserved_tokens,
+        )
+
+    if project_intent and not is_commercial and not payload.conversation_mode:
+        _write_project_intent_if_needed(db, user_id, project_intent)
 
     memory_saved = False
     saved_messages = None
@@ -625,7 +651,7 @@ def chat(
     return {
         "reply": reply,
         **({"conversation_saved": memory_saved, "conversation_messages": saved_messages} if payload.conversation_mode else {}),
-        "tokens_consumed": reserved_tokens,
+        "tokens_consumed": charged_tokens,
         "quota": {
             "feature": "global",
             "plan": getattr(reserved_quota, "plan", None) or getattr(q, "plan", None) or "essentiel",

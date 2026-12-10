@@ -304,7 +304,7 @@ def sync_plan_quotas(db: Session, user_id: int, plan: str) -> None:
     db.flush()
 
 
-def update_quota(db: Session, user_id: int, amount: int, feature: str = _CANONICAL_FEATURE):
+def update_quota(db: Session, user_id: int, amount: int, feature: str = _CANONICAL_FEATURE, *, commit: bool = True):
     """Décrémente réellement le quota IA.
 
     Important : `feature` est conservé dans la signature pour compatibilité,
@@ -316,6 +316,10 @@ def update_quota(db: Session, user_id: int, amount: int, feature: str = _CANONIC
         amt = 1
 
     global_quota = _get_global_quota(db, int(user_id))
+    # Serialize canonical quota writers and refresh any previously loaded ORM row.
+    global_quota = db.query(QuotaModel).filter(
+        QuotaModel.id == global_quota.id
+    ).populate_existing().with_for_update().one()
 
     try:
         effective_plan, _override = get_effective_plan(db, user_id=int(user_id), base_plan=_get_plan(global_quota))
@@ -356,6 +360,53 @@ def update_quota(db: Session, user_id: int, amount: int, feature: str = _CANONIC
     _set_reset_at(daily_quota, _next_midnight_utc())
     db.add(daily_quota)
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(global_quota)
     return global_quota
+
+
+def reserve_coach_quota(db: Session, user_id: int, amount: int):
+    """Reserve inside the caller transaction; never commit before settlement.
+
+    Caller must settle exactly once or roll back, using the same session.
+    The canonical row lock remains held until transaction completion.
+    """
+    if type(amount) is not int or amount <= 0:
+        raise ValueError("Invalid reservation amount")
+    daily_feature = _daily_feature()
+    quota = update_quota(db, user_id, amount, commit=False)
+    if quota is None:
+        return None
+    daily = _query_quota(db, user_id, daily_feature)
+    if daily is None:
+        raise RuntimeError("Reservation daily bucket missing")
+    return {"global": quota, "daily": daily, "amount": amount,
+            "transaction": db.get_transaction(), "settled": False}
+
+
+def settle_coach_quota(db: Session, reservation: dict, actual: int):
+    """Adjust both reserved buckets atomically, without calling update_quota again.
+
+    If actual exceeds available capacity, fail closed; caller rolls back and
+    must not deliver the generated response. Zero releases the reservation.
+    """
+    if type(actual) is not int or actual < 0:
+        raise ValueError("Invalid measured usage")
+    if reservation["settled"] or reservation["transaction"] is not db.get_transaction() or not db.in_transaction():
+        raise RuntimeError("Invalid or already settled reservation")
+    delta = actual - reservation["amount"]
+    quotas = (reservation["global"], reservation["daily"])
+    for quota in quotas:
+        used = _get_used(quota) + delta
+        if used < 0 or used > _get_limit(quota):
+            raise ValueError("Measured usage exceeds quota capacity")
+    for quota in quotas:
+        _set_used(quota, _get_used(quota) + delta)
+        _set_remaining(quota, _get_limit(quota) - _get_used(quota))
+        db.add(quota)
+    db.flush()
+    reservation["settled"] = True
+    return reservation["global"]

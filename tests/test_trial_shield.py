@@ -47,7 +47,8 @@ class TrialShieldTests(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertIn("pg_advisory_xact_lock", str(calls[0].args[0]))
         self.assertEqual(calls[1].args[1]["email_key"], shield.pseudonym(SECRET, "email", "a@example.invalid"))
-        self.assertEqual(calls[3].args[1], {"attempt_id": 41, "prior": 2, "ip_24h": None, "ip_7d": None})
+        self.assertEqual(calls[3].args[1], {"attempt_id": 41, "prior": 2, "ip_24h": None, "ip_7d": None,
+                                             "reasons": '["email_domain_not_listed"]'})
         self.assertNotIn("a@example.invalid", str(calls).lower())
         self.db.commit.assert_not_called()
         self.db.rollback.assert_not_called()

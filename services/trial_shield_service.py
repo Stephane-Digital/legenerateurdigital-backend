@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import os
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+from services.trial_email_service import classify_email_domain
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +39,7 @@ def _record_observation(db: Session, *, secret: bytes, email: str, activation_id
     email_key = pseudonym(secret, "email", clean_email)
     activation_key = pseudonym(secret, "activation", str(activation_id))
 
+    email_signal = classify_email_domain(clean_email)
     ip_key = pseudonym(secret, "ip", client_ip) if client_ip else None
     # Acquire locks in a stable order across workers and signals.
     lock_ids = {int.from_bytes(bytes.fromhex(key)[:8], "big", signed=True)
@@ -70,9 +74,11 @@ def _record_observation(db: Session, *, secret: bytes, email: str, activation_id
     db.execute(text("""
         INSERT INTO public.trial_shield_decisions
             (attempt_id, mode, decision, prior_email_activations,
-             prior_ip_activations_24h, prior_ip_activations_7d)
-        VALUES (:attempt_id, 'observe', 'observed', :prior, :ip_24h, :ip_7d)
-    """), {"attempt_id": attempt_id, "prior": int(prior), "ip_24h": ip_24h, "ip_7d": ip_7d})
+             prior_ip_activations_24h, prior_ip_activations_7d, reason_codes)
+        VALUES (:attempt_id, 'observe', 'observed', :prior, :ip_24h, :ip_7d,
+                CAST(:reasons AS JSONB))
+    """), {"attempt_id": attempt_id, "prior": int(prior), "ip_24h": ip_24h, "ip_7d": ip_7d,
+           "reasons": json.dumps([email_signal])})
     return True
 
 

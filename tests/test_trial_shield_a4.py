@@ -37,7 +37,8 @@ class IPTests(unittest.TestCase):
                         activation_id=7, client_ip="8.8.8.8"))
         calls = db.execute.call_args_list
         self.assertEqual(len(calls), 6)
-        self.assertEqual(calls[-1].args[1], {"attempt_id": 42, "prior": 0, "ip_24h": 3, "ip_7d": 5})
+        self.assertEqual(calls[-1].args[1], {"attempt_id": 42, "prior": 0, "ip_24h": 3, "ip_7d": 5,
+                                           "reasons": '["email_domain_not_listed"]'})
         self.assertNotIn("8.8.8.8", str(calls))
         db.commit.assert_not_called()
 

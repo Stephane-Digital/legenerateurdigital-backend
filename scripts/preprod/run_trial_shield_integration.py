@@ -201,6 +201,175 @@ class IsolatedPostgresTests(unittest.TestCase):
                 self.assertEqual(sorted([a.result(timeout=30),b.result(timeout=30)]),["allow","deny"])
 
 
+class BillingPostgresTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timedelta, timezone
+        from services import systemeio_billing_service as billing
+        from services.systemeio_signed_event_service import Event, record_event, _identity
+        from services.ai_quota_service import _daily_feature
+        import hashlib
+        self.billing=billing
+        self.Event=Event
+        self.record_event=record_event
+        self.hashlib=hashlib
+        self.daily_feature=_daily_feature()
+        self.start=datetime.now(timezone.utc)-timedelta(days=1)
+        self.end=self.start+timedelta(days=30)
+        self.previous=self.start-timedelta(days=30)
+        self.env=patch.dict(os.environ, {"LGD_SIO_V2_APPLY_MODE":"internal",
+            "LGD_SIO_V2_IDENTITY_SECRET":"ci-billing-identity-secret-123456789",
+            "LGD_SIO_V2_PLAN_IDS":'{"50":"pro"}'})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.email=self._testMethodName+"@example.invalid"
+        self.subject=_identity(self.email.lower())
+        self.baseid=2000000+sum((i+1)*ord(c) for i,c in enumerate(self._testMethodName))*100
+        self.facts=dict(subject_key=self.subject,customer_id=self.baseid+1,order_id=self.baseid+2,
+                        order_item_id=self.baseid+3,price_plan_id=50,plan="pro")
+        self.subid=self.baseid+4
+
+    def capture(self,kind,offset=0):
+        from datetime import timedelta
+        kwargs=dict(self.facts)
+        if kind=="payment":
+            pid=self.baseid+10+offset
+            event=self.Event(kind=kind,business_key=f"payment:{pid}",disposition="payment_candidate",
+                             subscription_id=self.subid,payment_id=pid,
+                             paid_at=self.start+timedelta(hours=1,minutes=offset),amount_total=6700,**kwargs)
+        else:
+            event=self.Event(kind=kind,business_key=f"item:{self.facts['order_item_id']}",
+                             disposition="sale_notice" if kind=="sale" else "cancel_candidate",**kwargs)
+        message=f"ci-{kind}-{self.baseid}-{offset}"
+        digest=self.hashlib.sha256(message.encode()).hexdigest()
+        with SessionLocal() as db:
+            self.record_event(db,event,message,digest)
+            eid=db.execute(text("SELECT id FROM public.lgd_sio_signed_events WHERE kind=:kind AND message_id=:msg"),
+                           {"kind":kind,"msg":message}).scalar_one()
+            db.commit()
+            return eid
+
+    def account(self,plan="trial",past_binding=False):
+        seed(self.email.lower(),self._testMethodName,plan)
+        self.assertEqual(submit(self._testMethodName).status_code,200)
+        with engine.begin() as conn:
+            uid=conn.execute(text("SELECT id FROM users WHERE email=:email"),{"email":self.email.lower()}).scalar_one()
+            conn.execute(text("UPDATE ia_quota SET tokens_used=1234 WHERE user_id=:uid AND feature='global'"),{"uid":uid})
+            conn.execute(text("UPDATE ia_quota SET tokens_used=321 WHERE user_id=:uid AND feature=:feature"),
+                         {"uid":uid,"feature":self.daily_feature})
+            if past_binding:
+                conn.execute(text("""
+                    INSERT INTO public.lgd_sio_subscription_bindings
+                     (user_id,subscription_id,order_item_id,customer_id,order_id,price_plan_id,
+                      subject_key,plan,status,period_start,period_end,last_paid_at)
+                    VALUES (:uid,:sub,:order_item_id,:customer_id,:order_id,:price_plan_id,
+                            :subject_key,:plan,'active',:previous,:start,:previous)
+                """),dict(self.facts,uid=uid,sub=self.subid,previous=self.previous,start=self.start))
+        return uid
+
+    def apply(self,eid,uid):
+        with SessionLocal() as db:
+            result=self.billing.apply_payment(db,event_id=eid,user_id=uid,period_start=self.start,
+                    period_end=self.end,reconciliation_ref="ci-verified-period")
+            db.commit()
+            return result
+
+    def usage(self,uid):
+        with engine.connect() as conn:
+            rows=conn.execute(text("""
+                SELECT feature,tokens_used,credits FROM ia_quota
+                WHERE user_id=:uid AND feature IN ('global',:feature)
+            """),{"uid":uid,"feature":self.daily_feature}).all()
+            return {r[0]:(r[1],r[2]) for r in rows}
+
+    def test_initial_and_duplicate_preserve_daily(self):
+        uid=self.account()
+        self.capture("sale")
+        eid=self.capture("payment")
+        self.assertEqual(self.apply(eid,uid),"initial")
+        self.assertEqual(self.usage(uid),{"global":(0,6000000),self.daily_feature:(321,250000)})
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE ia_quota SET tokens_used=444 WHERE user_id=:uid AND feature='global'"),{"uid":uid})
+        self.assertEqual(self.apply(eid,uid),"duplicate")
+        self.assertEqual(self.usage(uid)["global"],(444,6000000))
+        second=self.capture("payment",1)
+        with self.assertRaises(HTTPException): self.apply(second,uid)
+        self.assertEqual(self.usage(uid)["global"],(444,6000000))
+
+    def test_paid_baseline_preserves_usage(self):
+        uid=self.account("pro")
+        self.capture("sale")
+        self.assertEqual(self.apply(self.capture("payment"),uid),"baseline")
+        self.assertEqual(self.usage(uid),{"global":(1234,6000000),self.daily_feature:(321,250000)})
+
+    def test_renewal_from_expired_period(self):
+        uid=self.account("pro",past_binding=True)
+        with SessionLocal() as db:
+            self.assertFalse(generation_access(db,uid)["allowed"])
+        self.capture("sale")
+        eid=self.capture("payment")
+        self.assertEqual(self.apply(eid,uid),"renewal")
+        self.assertEqual(self.usage(uid),{"global":(0,6000000),self.daily_feature:(321,250000)})
+        with SessionLocal() as db:
+            self.assertTrue(generation_access(db,uid)["allowed"])
+
+    def test_cancellation_first_blocks_new_grant(self):
+        uid=self.account()
+        self.capture("cancel")
+        self.capture("sale")
+        eid=self.capture("payment")
+        with self.assertRaises(HTTPException): self.apply(eid,uid)
+        self.assertEqual(self.usage(uid)["global"],(1234,150000))
+
+    def test_payment_before_sale_retry(self):
+        uid=self.account()
+        eid=self.capture("payment")
+        with self.assertRaises(HTTPException): self.apply(eid,uid)
+        self.capture("sale")
+        self.assertEqual(self.apply(eid,uid),"initial")
+
+    def test_cancellation_preserves_consumption(self):
+        uid=self.account("pro",past_binding=True)
+        eid=self.capture("cancel")
+        for expected in ("canceled","duplicate"):
+            with SessionLocal() as db:
+                self.assertEqual(self.billing.apply_cancellation(db,event_id=eid,user_id=uid,
+                    effective_at=self.start,reconciliation_ref="ci-verified-cancel"),expected)
+                db.commit()
+        self.assertEqual(self.usage(uid),{"global":(1234,0),self.daily_feature:(321,0)})
+        with SessionLocal() as db:
+            self.assertFalse(generation_access(db,uid)["allowed"])
+
+    def test_rollback_all_billing_writes(self):
+        uid=self.account()
+        self.capture("sale")
+        eid=self.capture("payment")
+        original=self.billing._sync_quota
+        def fail_after_sync(*args,**kwargs):
+            original(*args,**kwargs)
+            raise RuntimeError("ci injected billing failure")
+        with patch.object(self.billing,"_sync_quota",side_effect=fail_after_sync):
+            with self.assertRaises(RuntimeError): self.apply(eid,uid)
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM public.lgd_sio_applied_payments WHERE user_id=:uid"),{"uid":uid}).scalar_one(),0)
+            self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM public.lgd_sio_subscription_bindings WHERE user_id=:uid"),{"uid":uid}).scalar_one(),0)
+        self.assertEqual(self.usage(uid)["global"],(1234,150000))
+        self.assertEqual(self.apply(eid,uid),"initial")
+
+    def test_concurrent_same_payment(self):
+        uid=self.account()
+        self.capture("sale")
+        eid=self.capture("payment")
+        barrier=Barrier(2)
+        def run():
+            barrier.wait(timeout=10)
+            return self.apply(eid,uid)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(run); b=pool.submit(run)
+            self.assertEqual(sorted([a.result(timeout=30),b.result(timeout=30)]),["duplicate","initial"])
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM public.lgd_sio_applied_payments WHERE user_id=:uid"),{"uid":uid}).scalar_one(),1)
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

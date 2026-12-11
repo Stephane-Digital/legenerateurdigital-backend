@@ -82,7 +82,7 @@ def finalize_paid_activation(db,reservation,user_id):
         billing._review()
 
 
-def _queue_token(db,email,kind,plan,end,*,recover=False):
+def _queue_token(db,email,kind,plan,end,*,recover=False,convert_trial=False):
     now=_now(db)
     expiry=min(now+timedelta(hours=48),end)
     if expiry<=now+timedelta(minutes=5):
@@ -93,9 +93,12 @@ def _queue_token(db,email,kind,plan,end,*,recover=False):
         SELECT id,used,access_type,plan FROM activation_tokens
         WHERE email=:email ORDER BY id DESC FOR UPDATE
     """),{"email":email}).mappings().all()
-    if recover:
-        # Keep the SAME activation id: sticky Trial Shield review is preserved.
-        candidates=[r for r in rows if r["used"] is False and r["access_type"]==kind and r["plan"]==plan]
+    if recover or convert_trial:
+        # Keep the SAME activation id: sticky Trial Shield review is preserved
+        # on trial recovery. Paid conversion requires a verified payment.
+        candidates=[r for r in rows if r["used"] is False and
+                    ((r["access_type"]=="trial" and r["plan"] in {"trial","azur"}) if convert_trial
+                     else (r["access_type"]==kind and r["plan"]==plan))]
         if len(candidates)!=1:
             billing._review()
         tid=candidates[0]["id"]
@@ -103,10 +106,12 @@ def _queue_token(db,email,kind,plan,end,*,recover=False):
             SELECT EXISTS(SELECT 1 FROM public.lgd_activation_outbox
              WHERE token_id=:id AND created_at>clock_timestamp()-INTERVAL '1 hour')
         """),{"id":tid}).scalar_one()
-        if recent:
+        if recent and not convert_trial:
             raise HTTPException(429,detail="Un lien a déjà été préparé récemment.")
-        db.execute(text("UPDATE activation_tokens SET token=:token,expires_at=:expiry WHERE id=:id AND used=FALSE"),
-                   {"token":token,"expiry":expiry,"id":tid})
+        db.execute(text("""
+            UPDATE activation_tokens SET token=:token,expires_at=:expiry,access_type=:kind,plan=:plan
+            WHERE id=:id AND used=FALSE
+        """),{"token":token,"expiry":expiry,"id":tid,"kind":kind,"plan":plan})
         db.execute(text("""
             UPDATE public.lgd_activation_outbox SET status='obsolete',finished_at=clock_timestamp()
             WHERE token_id=:id AND status='queued'
@@ -176,8 +181,11 @@ def provision_paid(db,*,event_id,email,period_start,period_end,reconciliation_re
         if (prior["event_id"],prior["period_start"],prior["period_end"])==(event_id,start,end):
             return "duplicate"
         billing._review()
-    if _pending(db,email):
-        # Do not silently replace an existing trial/legacy paid invitation.
+    pending=_pending(db,email)
+    convert_trial=bool(pending and pending["access_type"]=="trial"
+                       and pending["status"] in {"trial_pending","trial_expired"})
+    if pending and not convert_trial:
+        # Legacy paid or otherwise inconsistent invitations require review.
         billing._review()
     if db.execute(text("""
         SELECT EXISTS(SELECT 1 FROM public.lgd_sio_subscription_bindings
@@ -190,11 +198,21 @@ def provision_paid(db,*,event_id,email,period_start,period_end,reconciliation_re
         VALUES (:key,:eid,:sub,:item,:start,:end,:ref)
     """),{"key":_identity(email),"eid":event_id,"sub":payment["subscription_id"],
           "item":payment["order_item_id"],"start":start,"end":end,"ref":ref})
-    db.execute(text("""
-        INSERT INTO pending_access(email,status,access_type,plan,starts_at,ends_at,updated_at)
-        VALUES (:email,'paid_pending','paid',:plan,:start,:end,NOW())
-    """),{"email":email,"plan":payment["plan"],"start":start.replace(tzinfo=None),"end":end.replace(tzinfo=None)})
-    return _queue_token(db,email,"paid",payment["plan"],end)
+    params={"email":email,"plan":payment["plan"],"start":start.replace(tzinfo=None),"end":end.replace(tzinfo=None)}
+    if convert_trial:
+        changed=db.execute(text("""
+            UPDATE pending_access SET status='paid_pending',access_type='paid',plan=:plan,
+                starts_at=:start,ends_at=:end,updated_at=NOW()
+            WHERE email=:email AND access_type='trial' AND status IN ('trial_pending','trial_expired')
+        """),params)
+        if changed.rowcount!=1:
+            billing._review()
+    else:
+        db.execute(text("""
+            INSERT INTO pending_access(email,status,access_type,plan,starts_at,ends_at,updated_at)
+            VALUES (:email,'paid_pending','paid',:plan,:start,:end,NOW())
+        """),params)
+    return _queue_token(db,email,"paid",payment["plan"],end,convert_trial=convert_trial)
 
 
 def recover_link(db,*,email):

@@ -1,5 +1,5 @@
 """Explicitly opt-in, single-attempt email dispatch. No automatic retry on uncertainty."""
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import hashlib
 import os
 from urllib.parse import urlsplit, urlencode
@@ -41,9 +41,22 @@ def dispatch_one(session_factory):
     # held across the network. A subsequent cancellation still blocks activation.
     try:
         with session_factory() as db:
+            if access._existing(db,payload["email"]):
+                raise ValueError("Account already exists")
+            pending=access._pending(db,payload["email"])
+            if (not pending or pending["status"]!=payload["access_type"]+"_pending"
+                    or pending["access_type"]!=payload["access_type"] or pending["plan"]!=payload["plan"]):
+                raise ValueError("Invitation no longer eligible")
             if payload["access_type"]=="paid":
                 access.check_managed_pending(db,payload["email"],"paid")
-        hours=max(1,int((access._utc(payload["expires_at"])-datetime.now(timezone.utc)).total_seconds()//3600))
+            elif not access._utc(pending["starts_at"])<=access._now(db)<access._utc(pending["ends_at"]):
+                raise ValueError("Trial expired")
+        remaining=access._utc(payload["expires_at"])-datetime.now(timezone.utc)
+        # Existing email template communicates whole hours; do not overstate
+        # validity for a link that expires within the next hour.
+        if remaining<timedelta(hours=1):
+            raise ValueError("Invitation expires too soon")
+        hours=int(remaining.total_seconds()//3600)
         result=send_activation_email_safely(to_email=payload["email"],
             activation_url=origin+"/auth/activate?"+urlencode({"token":payload["token"]}),
             access_type=payload["access_type"],plan=payload["plan"],expires_in_hours=hours,

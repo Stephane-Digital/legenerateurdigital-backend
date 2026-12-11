@@ -498,6 +498,42 @@ class AccessLifecyclePostgresTests(unittest.TestCase):
             self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM pending_access WHERE email=:email"),{"email":self.email}).scalar_one(),0)
         self.assertEqual(self.trial(eid),"queued")
 
+    def test_trial_pending_converts_to_paid(self):
+        self.assertEqual(self.trial(self.capture("trial")),"queued")
+        old=self.token()
+        self.capture("sale")
+        self.assertEqual(self.paid(self.capture("payment")),"queued")
+        new=self.token()
+        self.assertEqual(new["id"],old["id"])
+        self.assertEqual(new["access_type"],"paid")
+        self.assertNotEqual(new["token"],old["token"])
+        with self.assertRaises(HTTPException):submit(old["token"])
+        self.assertEqual(submit(new["token"]).status_code,200)
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("""
+                SELECT q.credits FROM ia_quota q JOIN users u ON u.id=q.user_id
+                WHERE u.email=:email AND q.feature='global'
+            """),{"email":self.email}).scalar_one(),6000000)
+
+    def test_email_dispatch_mocked_once(self):
+        # Only the disposable test DB is touched; isolate this scenario's queue.
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE public.lgd_activation_outbox SET status='obsolete',finished_at=clock_timestamp()
+                WHERE status='queued'
+            """))
+        self.assertEqual(self.trial(self.capture("trial")),"queued")
+        token=self.token()
+        with patch.dict(os.environ,{"LGD_SIO_ACTIVATION_MAIL_MODE":"send",
+              "LGD_SIO_ACTIVATION_FRONTEND_ORIGIN":"https://ci.example.invalid",
+              "RESEND_API_KEY":"ci-fake"}), patch.object(self.outbox,"send_activation_email_safely",return_value={"sent":True}) as send:
+            self.assertEqual(self.outbox.dispatch_one(SessionLocal),"sent")
+            self.assertEqual(self.outbox.dispatch_one(SessionLocal),"empty")
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["to_email"],self.email)
+            self.assertIn(token["token"],send.call_args.kwargs["activation_url"])
+            self.assertTrue(send.call_args.kwargs["idempotency_key"].startswith("lgd-activation-"))
+
     def test_email_worker_off_no_provider(self):
         with patch.object(self.outbox,"send_activation_email_safely") as send:
             self.assertEqual(self.outbox.dispatch_one(SessionLocal),"off")

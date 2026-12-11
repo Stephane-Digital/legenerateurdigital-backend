@@ -41,6 +41,10 @@ class RiskTests(unittest.TestCase):
             r = self.risk(**kw)
             self.assertEqual((r.decision, r.retry_after), ("rate_limited", 600))
 
+    def test_rate_limit_precedes_duplicate_denial(self):
+        r = self.risk(prior_grants=1, mailbox_10m=3)
+        self.assertEqual((r.score, r.decision), (100, "rate_limited"))
+
     def test_daily_limit(self):
         r = self.risk(ip_24h=30)
         self.assertEqual((r.decision, r.retry_after), ("rate_limited", 86400))

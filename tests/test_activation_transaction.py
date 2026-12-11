@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException, Response
 from routes import auth_activation as route
+from services.trial_decision_service import Verdict
 
 
 class ActivationTransactionTests(unittest.TestCase):
@@ -69,6 +70,30 @@ class ActivationTransactionTests(unittest.TestCase):
         self.assertTrue(json.loads(result.body)["auto_login"])
         self._pending_for_activation.assert_called_once_with(self.db, self.record["email"], lock=True)
         self.db.rollback.assert_not_called()
+
+    def test_review_persists_without_creating_account_or_consuming_link(self):
+        with patch.object(route, "evaluate_trial_activation", return_value=Verdict("review")):
+            result = route.consume_token(self.payload(), db=self.db)
+        self.assertEqual(result.status_code, 403)
+        self.db.commit.assert_called_once()
+        self._activate_new_user.assert_not_called()
+        self._mark_token_used.assert_not_called()
+
+    def test_throttle_no_account(self):
+        with patch.object(route, "evaluate_trial_activation", return_value=Verdict("rate_limited", 600)):
+            result = route.consume_token(self.payload(), db=self.db)
+        self.assertEqual(result.status_code, 429)
+        self.assertEqual(result.headers["Retry-After"], "600")
+        self._activate_new_user.assert_not_called()
+        self._mark_token_used.assert_not_called()
+
+    def test_paid_bypasses_trial_decision(self):
+        self.record.update(access_type="paid", plan="pro")
+        self.pending.update(access_type="paid", plan="pro", status="paid_pending")
+        with patch.object(route, "evaluate_trial_activation") as evaluate:
+            result = route.consume_token(self.payload(), db=self.db)
+        self.assertEqual(result.status_code, 200)
+        evaluate.assert_not_called()
 
     def test_invalid_token(self):
         self._lock_token_for_consumption.return_value = None

@@ -11,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from services.trial_email_service import classify_email_domain, UNAVAILABLE
-from services.trial_risk_engine import assess, mailbox_identity, POLICY_VERSION, Risk
+from services.trial_risk_engine import assess, mailbox_identity, POLICY_VERSION
 from services.trial_shield_service import pseudonym
 from services.turnstile_service import required_for_trial
 

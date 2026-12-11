@@ -41,8 +41,8 @@ def assess(*, email_signal: str, prior_grants: int, mailbox_10m: int,
         score += 25
         reasons.append("ip_repeat_grants")
     if prior_grants > 0:
+        score = 100
         reasons.append("mailbox_prior_trial_30d")
-        return Risk(100, "deny", tuple(reasons))
     # Limits apply to verified activation submissions, not all HTTP traffic.
     if ip_24h is not None and ip_24h >= 30:
         reasons.append("ip_limit_24h")
@@ -53,4 +53,6 @@ def assess(*, email_signal: str, prior_grants: int, mailbox_10m: int,
         if ip_10m is not None and ip_10m >= 10:
             reasons.append("ip_limit_10m")
         return Risk(min(score, 100), "rate_limited", tuple(reasons), 600)
+    if prior_grants > 0:
+        return Risk(100, "deny", tuple(reasons))
     return Risk(min(score, 100), "review" if score >= 60 else "allow", tuple(reasons))

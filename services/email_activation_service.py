@@ -16,12 +16,12 @@ def _env(name: str, default: str = "") -> str:
     return (os.getenv(name) or default).strip()
 
 
-def _subject(access_type: str, plan: str) -> str:
+def _subject(access_type: str, plan: str, expires_in_hours: int = 48) -> str:
     access = (access_type or "").strip().lower()
     clean_plan = (plan or "").strip().lower()
 
     if access == "trial" or clean_plan == "trial":
-        return "🚀 Active ton essai gratuit LGD — lien valable 48h"
+        return f"🚀 Active ton essai gratuit LGD — lien valable {expires_in_hours}h"
 
     label = {
         "essentiel": "Essentiel",
@@ -29,7 +29,7 @@ def _subject(access_type: str, plan: str) -> str:
         "ultime": "Ultime",
     }.get(clean_plan, "LGD")
 
-    return f"🚀 Active ton accès LGD {label} — lien valable 48h"
+    return f"🚀 Active ton accès LGD {label} — lien valable {expires_in_hours}h"
 
 
 def _first_name(full_name: str | None, email: str) -> str:
@@ -147,6 +147,7 @@ def send_activation_email_safely(
     plan: str = "trial",
     expires_in_hours: int = 48,
     full_name: str | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """
     Envoie l'email d'activation LGD via Resend.
@@ -171,7 +172,7 @@ def send_activation_email_safely(
         "from": from_email,
         "to": [clean_email],
         "reply_to": [support_email],
-        "subject": _subject(access_type, plan),
+        "subject": _subject(access_type, plan, expires_in_hours),
         "html": _html_body(
             first_name=first_name,
             activation_url=clean_url,
@@ -191,6 +192,7 @@ def send_activation_email_safely(
     "Authorization": f"Bearer {api_key}",
     "Content-Type": "application/json",
     "User-Agent": "LGD-Backend/1.0",
+    **({"Idempotency-Key": idempotency_key} if idempotency_key else {}),
 },
         method="POST",
     )

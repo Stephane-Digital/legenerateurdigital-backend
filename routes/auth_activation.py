@@ -16,6 +16,7 @@ from services.auth_service import (
     hash_password,
 )
 from services.activation_policy import validate_activation, token_is_valid, validate_password
+from services import systemeio_access_service as commercial
 from services.trial_decision_service import evaluate_trial_activation
 from services.trial_ip_service import trusted_client_ip
 from services.turnstile_service import public_config, required_for_trial, verify_and_reserve
@@ -254,6 +255,7 @@ def activate_token(payload: ActivationTokenPayload, response: Response, db: Sess
     email = str(record["email"] or "").strip().lower()
     pending = _pending_for_activation(db, email)
     access_type, plan = validate_activation(record, pending, existing_user=bool(_find_existing_user_id(db, email)))
+    commercial.check_managed_pending(db, email, access_type)
     return {
         "valid": True,
         "email": email,
@@ -268,6 +270,12 @@ def activate_token(payload: ActivationTokenPayload, response: Response, db: Sess
 @router.post("/consume-token")
 def consume_token(payload: ConsumeTokenPayload, request: Request = None, db: Session = Depends(get_db)):
     try:
+        if commercial.enabled():
+            # Serialize provisioning/recovery/activation before taking row locks.
+            metadata = _get_token_metadata(db, payload.token)
+            if not _is_token_valid(metadata):
+                raise HTTPException(400, detail="Lien invalide, expiré ou déjà utilisé.")
+            commercial.lock_activation(db, str(metadata["email"]).strip().lower())
         record = _lock_token_for_consumption(db, payload.token)
         if not record:
             raise HTTPException(
@@ -286,6 +294,7 @@ def consume_token(payload: ConsumeTokenPayload, request: Request = None, db: Ses
         access_type, plan = validate_activation(
             record, pending, existing_user=bool(_find_existing_user_id(db, token_email))
         )
+        managed = commercial.check_managed_pending(db, token_email, access_type)
         if access_type == "trial":
             if required_for_trial():
                 verify_and_reserve(db, payload.turnstile_token)
@@ -319,6 +328,8 @@ def consume_token(payload: ConsumeTokenPayload, request: Request = None, db: Ses
             pending=pending,
             access_type=access_type,
         )
+        if managed is not None:
+            commercial.finalize_paid_activation(db, managed, int(user["id"]))
         _mark_token_used(db, int(record["id"]))
 
         access_token = create_access_token(

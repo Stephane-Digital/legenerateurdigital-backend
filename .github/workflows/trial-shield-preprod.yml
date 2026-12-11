@@ -33,7 +33,7 @@ jobs:
       PGUSER: lgd_test
       PGPASSWORD: local_ci_only
       PGDATABASE: lgd_trial_shield_ci
-      JWT_SECRET: local-ci-fake-jwt-secret-not-for-production
+      SECRET_KEY: local-ci-fake-jwt-secret-not-for-production
       ADMIN_API_KEY: local-ci-fake-admin-api-key-not-for-production
       LGD_ADMIN_KEY: local-ci-fake-admin-key-not-for-production
       ACCESS_TOKEN_EXPIRE_MINUTES: "60"

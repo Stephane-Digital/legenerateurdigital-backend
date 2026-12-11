@@ -276,8 +276,17 @@ def parse_event(kind: str, body: dict, digest: str) -> Event | None:
                  payment_id=payment_id, paid_at=paid_at, amount_total=total, **common)
 
 
+def lock_order_item(db, order_item_id: int) -> None:
+    # Separate two-integer advisory namespace from Trial Shield bigint locks.
+    # Hash collisions only serialize unrelated items; no authorization by hash.
+    db.execute(text("SELECT pg_advisory_xact_lock(81093, hashtext(:item))"),
+               {"item": str(order_item_id)})
+
+
 def record_event(db, event: Event, message_id: str, digest: str) -> str:
     """Atomic capture; neither a receipt nor a candidate grants any quota."""
+    if event.order_item_id is not None:
+        lock_order_item(db, event.order_item_id)
     params = dict(vars(event), message_id=message_id, body_digest=digest)
     inserted = db.execute(text("""
         INSERT INTO public.lgd_sio_signed_events

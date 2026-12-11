@@ -4,6 +4,7 @@ No quota reset, user deactivation, trial extension or Business data mutation.
 Dates in pending_access are stored as naive UTC by pending_access_service.
 """
 from datetime import datetime, timezone
+import os
 
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -63,6 +64,15 @@ def generation_access(db: Session, user_id: int, *, state=None):
         if not plan:
             raise HTTPException(503, detail="Droits IA indisponibles")
         state = get_plan_state(db, user_id=uid, base_plan=plan)
+    # Only managed subscriptions, only under the explicit staged apply mode.
+    # Existing paid accounts without an imported commercial binding are unchanged.
+    if state["base_plan"] in _PAID and os.getenv("LGD_SIO_V2_APPLY_MODE", "off") == "internal":
+        period = db.execute(text("""
+            SELECT status, period_end FROM public.lgd_sio_subscription_bindings
+            WHERE user_id = :uid
+        """), {"uid": uid}).mappings().one_or_none()
+        if period and (period["status"] != "active" or _utc(period["period_end"]) <= datetime.now(timezone.utc)):
+            return {"allowed": False, "reason": "subscription_inactive", "trial_ends_at": None}
     trial = None
     if state["base_plan"] == "azur" and state["effective_plan"] == "azur":
         rows = db.execute(text("""

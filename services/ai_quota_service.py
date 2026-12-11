@@ -77,7 +77,7 @@ def _daily_limit_for_plan(plan: str, monthly_limit: int) -> int:
 
 
 def _today_key() -> str:
-    return datetime.date.today().isoformat()
+    return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
 
 
 def _daily_feature() -> str:

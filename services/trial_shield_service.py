@@ -26,7 +26,7 @@ def observation_secret() -> bytes | None:
 
 
 def pseudonym(secret: bytes, kind: str, value: str) -> str:
-    if kind not in {"email", "activation", "ip", "mailbox"} or len(secret) < 32 or not value:
+    if kind not in {"email", "activation", "ip", "mailbox", "phone", "sms_activation", "sms_ip"} or len(secret) < 32 or not value:
         raise ValueError("Invalid Trial Shield signal")
     return hmac.new(secret, ("lgd:trial:v1:" + kind + ":" + value).encode("utf-8"),
                     hashlib.sha256).hexdigest()

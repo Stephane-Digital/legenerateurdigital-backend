@@ -251,7 +251,9 @@ class BillingPostgresTests(unittest.TestCase):
 
     def account(self,plan="trial",past_binding=False):
         seed(self.email.lower(),self._testMethodName,plan)
-        self.assertEqual(submit(self._testMethodName).status_code,200)
+        # Seed pre-existing legacy accounts before enabling managed billing.
+        with patch.dict(os.environ, {"LGD_SIO_V2_APPLY_MODE":"off"}):
+            self.assertEqual(submit(self._testMethodName).status_code,200)
         with engine.begin() as conn:
             uid=conn.execute(text("SELECT id FROM users WHERE email=:email"),{"email":self.email.lower()}).scalar_one()
             conn.execute(text("UPDATE ia_quota SET tokens_used=1234 WHERE user_id=:uid AND feature='global'"),{"uid":uid})
@@ -369,6 +371,137 @@ class BillingPostgresTests(unittest.TestCase):
             self.assertEqual(sorted([a.result(timeout=30),b.result(timeout=30)]),["duplicate","initial"])
         with engine.connect() as conn:
             self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM public.lgd_sio_applied_payments WHERE user_id=:uid"),{"uid":uid}).scalar_one(),1)
+
+
+class AccessLifecyclePostgresTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timedelta, timezone
+        from services import systemeio_access_service as access
+        from services.systemeio_signed_event_service import Event, record_event, _identity
+        from services import activation_outbox_service as outbox
+        import hashlib
+        self.access=access
+        self.outbox=outbox
+        self.Event=Event
+        self.record_event=record_event
+        self.hashlib=hashlib
+        self.now=datetime.now(timezone.utc)
+        self.start=self.now-timedelta(days=1)
+        self.end=self.start+timedelta(days=30)
+        self.env=patch.dict(os.environ,{"LGD_SIO_V2_APPLY_MODE":"internal",
+            "LGD_SIO_V2_IDENTITY_SECRET":"ci-access-identity-secret-123456789",
+            "LGD_SIO_V2_PLAN_IDS":'{"50":"pro"}',"LGD_SIO_ACTIVATION_MAIL_MODE":"off"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.email=self._testMethodName.lower()+"@access.example.invalid"
+        self.subject=_identity(self.email)
+        self.baseid=3000000+sum((i+1)*ord(c) for i,c in enumerate(self._testMethodName))*100
+        self.facts=dict(subject_key=self.subject,customer_id=self.baseid+1,order_id=self.baseid+2,
+            order_item_id=self.baseid+3,price_plan_id=50,plan="pro")
+
+    def capture(self,kind):
+        if kind=="trial":
+            event=self.Event(kind=kind,business_key=f"contact:{self.baseid}",
+                disposition="trial_candidate",subject_key=self.subject,contact_id=self.baseid)
+        elif kind=="payment":
+            event=self.Event(kind=kind,business_key=f"payment:{self.baseid+4}",
+                disposition="payment_candidate",subscription_id=self.baseid+5,
+                payment_id=self.baseid+4,paid_at=self.start,amount_total=6700,**self.facts)
+        else:
+            event=self.Event(kind=kind,business_key=f"item:{self.baseid+3}",
+                disposition="sale_notice" if kind=="sale" else "cancel_candidate",**self.facts)
+        msg=f"access-{kind}-{self.baseid}"
+        with SessionLocal() as db:
+            self.record_event(db,event,msg,self.hashlib.sha256(msg.encode()).hexdigest())
+            eid=db.execute(text("SELECT id FROM public.lgd_sio_signed_events WHERE kind=:kind AND message_id=:msg"),
+                           {"kind":kind,"msg":msg}).scalar_one()
+            db.commit()
+            return eid
+
+    def paid(self,eid):
+        with SessionLocal() as db:
+            result=self.access.provision_paid(db,event_id=eid,email=self.email,period_start=self.start,
+                 period_end=self.end,reconciliation_ref="ci-source")
+            db.commit()
+            return result
+
+    def trial(self,eid):
+        with SessionLocal() as db:
+            result=self.access.provision_trial(db,event_id=eid,email=self.email,
+                 verified_optin_at=self.start,reconciliation_ref="ci-source")
+            db.commit()
+            return result
+
+    def token(self):
+        with engine.connect() as conn:
+            return dict(conn.execute(text("SELECT * FROM activation_tokens WHERE email=:email"),
+                 {"email":self.email}).mappings().one())
+
+    def test_paid_new_account_atomic_and_duplicate(self):
+        self.capture("sale")
+        eid=self.capture("payment")
+        self.assertEqual(self.paid(eid),"queued")
+        self.assertEqual(self.paid(eid),"duplicate")
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM users WHERE email=:email"),{"email":self.email}).scalar_one(),0)
+        token=self.token()
+        self.assertEqual(submit(token["token"]).status_code,200)
+        with engine.connect() as conn:
+            uid=conn.execute(text("SELECT id FROM users WHERE email=:email"),{"email":self.email}).scalar_one()
+            self.assertEqual(conn.execute(text("SELECT credits FROM ia_quota WHERE user_id=:uid AND feature='global'"),{"uid":uid}).scalar_one(),6000000)
+            self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM public.lgd_sio_applied_payments WHERE user_id=:uid"),{"uid":uid}).scalar_one(),1)
+            self.assertEqual(conn.execute(text("SELECT activated_user_id FROM public.lgd_sio_pending_grants WHERE email_key=:key"),{"key":self.subject}).scalar_one(),uid)
+        self.assertEqual(self.paid(eid),"duplicate")
+
+    def test_cancel_before_activation(self):
+        self.capture("sale")
+        self.assertEqual(self.paid(self.capture("payment")),"queued")
+        self.capture("cancel")
+        with self.assertRaises(HTTPException): submit(self.token()["token"])
+        self.assertFalse(self.token()["used"])
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM users WHERE email=:email"),{"email":self.email}).scalar_one(),0)
+
+    def test_trial_recovery_same_id_original_window(self):
+        from datetime import timedelta
+        eid=self.capture("trial")
+        self.assertEqual(self.trial(eid),"queued")
+        self.assertEqual(self.trial(eid),"already_requested")
+        old=self.token()
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE public.lgd_activation_outbox SET created_at=NOW()-INTERVAL '2 hours' WHERE token_id=:id"),{"id":old["id"]})
+            conn.execute(text("UPDATE activation_tokens SET expires_at=NOW()-INTERVAL '1 hour' WHERE id=:id"),{"id":old["id"]})
+        with SessionLocal() as db:
+            self.assertEqual(self.access.recover_link(db,email=self.email),"queued")
+            db.commit()
+        new=self.token()
+        self.assertEqual(new["id"],old["id"])
+        self.assertNotEqual(new["token"],old["token"])
+        with self.assertRaises(HTTPException):submit(old["token"])
+        with engine.connect() as conn:
+            end=conn.execute(text("SELECT ends_at FROM pending_access WHERE email=:email"),{"email":self.email}).scalar_one()
+            self.assertEqual(end,self.start.replace(tzinfo=None)+timedelta(days=7))
+        self.assertEqual(submit(new["token"]).status_code,200)
+
+    def test_expired_trial_cannot_recover(self):
+        self.assertEqual(self.trial(self.capture("trial")),"queued")
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE pending_access SET starts_at=NOW()-INTERVAL '8 days',ends_at=NOW()-INTERVAL '1 day' WHERE email=:email"),{"email":self.email})
+        with SessionLocal() as db:
+            with self.assertRaises(HTTPException):self.access.recover_link(db,email=self.email)
+
+    def test_provision_rollback_with_outbox_failure(self):
+        eid=self.capture("trial")
+        with patch.object(self.access,"_queue_token",side_effect=RuntimeError("ci queue failure")):
+            with self.assertRaises(RuntimeError):self.trial(eid)
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM pending_access WHERE email=:email"),{"email":self.email}).scalar_one(),0)
+        self.assertEqual(self.trial(eid),"queued")
+
+    def test_email_worker_off_no_provider(self):
+        with patch.object(self.outbox,"send_activation_email_safely") as send:
+            self.assertEqual(self.outbox.dispatch_one(SessionLocal),"off")
+            send.assert_not_called()
 
 
 if __name__ == "__main__":

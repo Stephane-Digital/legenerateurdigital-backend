@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -17,6 +17,8 @@ from services.auth_service import (
 )
 from services.activation_policy import validate_activation, token_is_valid, validate_password
 from services.trial_shield_service import observe_trial_activation
+from services.trial_ip_service import trusted_client_ip
+from services.turnstile_service import public_config, required_for_trial, verify_and_reserve
 
 router = APIRouter(prefix="/auth", tags=["Auth Activation"])
 
@@ -29,6 +31,7 @@ class ConsumeTokenPayload(ActivationTokenPayload):
     email: Optional[str] = None
     full_name: Optional[str] = None
     password: Optional[str] = None
+    turnstile_token: Optional[str] = None
 
 
 # ============================================================
@@ -258,11 +261,12 @@ def activate_token(payload: ActivationTokenPayload, response: Response, db: Sess
         "plan": plan,
         "expires_at": record["expires_at"].isoformat(),
         "used": False,
+        "turnstile": public_config(access_type),
     }
 
 
 @router.post("/consume-token")
-def consume_token(payload: ConsumeTokenPayload, db: Session = Depends(get_db)):
+def consume_token(payload: ConsumeTokenPayload, request: Request = None, db: Session = Depends(get_db)):
     try:
         record = _lock_token_for_consumption(db, payload.token)
         if not record:
@@ -283,7 +287,12 @@ def consume_token(payload: ConsumeTokenPayload, db: Session = Depends(get_db)):
             record, pending, existing_user=bool(_find_existing_user_id(db, token_email))
         )
         if access_type == "trial":
-            observe_trial_activation(db, email=token_email, activation_id=int(record["id"]))
+            if required_for_trial():
+                verify_and_reserve(db, payload.turnstile_token)
+                # Recheck the link and trial window after the bounded provider call.
+                validate_activation(record, pending)
+            observe_trial_activation(db, email=token_email, activation_id=int(record["id"]),
+                                     client_ip=trusted_client_ip(request))
         user = _activate_new_user(
             db=db,
             email=token_email,

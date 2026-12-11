@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -25,6 +26,7 @@ class ActivationTransactionTests(unittest.TestCase):
         self.user = {"id": 123, "email": self.record["email"], "plan": "azur"}
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(os.environ, {"LGD_TRIAL_SHIELD_MODE": "off", "LGD_TRIAL_TURNSTILE_MODE": "off"}))
         for name, value in {
             "_lock_token_for_consumption": self.record,
             "_get_token_metadata": self.record,

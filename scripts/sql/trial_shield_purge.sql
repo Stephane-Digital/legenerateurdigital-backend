@@ -6,4 +6,7 @@ DELETE FROM public.trial_shield_turnstile_receipts
 WHERE created_at < CURRENT_TIMESTAMP - INTERVAL '24 hours';
 DELETE FROM public.trial_shield_attempts
 WHERE created_at < CURRENT_TIMESTAMP - INTERVAL '30 days';
+-- A.6 ledger; apply A.6 migration before running this maintenance script.
+DELETE FROM public.trial_shield_checks
+WHERE created_at < CURRENT_TIMESTAMP - INTERVAL '30 days';
 COMMIT;

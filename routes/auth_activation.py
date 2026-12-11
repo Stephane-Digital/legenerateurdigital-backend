@@ -16,7 +16,7 @@ from services.auth_service import (
     hash_password,
 )
 from services.activation_policy import validate_activation, token_is_valid, validate_password
-from services.trial_shield_service import observe_trial_activation
+from services.trial_decision_service import evaluate_trial_activation
 from services.trial_ip_service import trusted_client_ip
 from services.turnstile_service import public_config, required_for_trial, verify_and_reserve
 
@@ -291,8 +291,23 @@ def consume_token(payload: ConsumeTokenPayload, request: Request = None, db: Ses
                 verify_and_reserve(db, payload.turnstile_token)
                 # Recheck the link and trial window after the bounded provider call.
                 validate_activation(record, pending)
-            observe_trial_activation(db, email=token_email, activation_id=int(record["id"]),
-                                     client_ip=trusted_client_ip(request))
+            verdict = evaluate_trial_activation(db, email=token_email, activation_id=int(record["id"]),
+                                                client_ip=trusted_client_ip(request))
+            if verdict.applied != "allow":
+                # Commit only the security record/Turnstile receipt, never an account.
+                # Returning a response avoids the HTTPException rollback handler.
+                code = 429 if verdict.applied == "rate_limited" else 403
+                message = ("Trop de tentatives récentes. Réessaie plus tard."
+                           if code == 429 else
+                           "Ton essai nécessite une vérification complémentaire. Contacte le support LGD.")
+                headers = {"Cache-Control": "private, no-store"}
+                if code == 429:
+                    headers["Retry-After"] = str(verdict.retry_after)
+                response = JSONResponse(status_code=code, content={"detail": message}, headers=headers)
+                db.commit()
+                return response
+            # A waiting signal lock must not extend an expired activation.
+            validate_activation(record, pending)
         user = _activate_new_user(
             db=db,
             email=token_email,

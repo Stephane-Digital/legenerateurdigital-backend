@@ -43,12 +43,12 @@ from routes.coach_ia import router as coach_ia_router
 from routes.coach_profile import router as coach_profile_router
 from routes.admin_ia_quotas import router as admin_ia_quotas_router
 from routes.admin_trial_shield import router as admin_trial_shield_router
-from routes.systemeio_webhook import router as systemeio_webhook_router
+from routes.systemeio_secure_webhooks import router as systemeio_secure_webhook_router
 from routes.social_connections import router as social_connections_router
 from routes.jobs_publish_due import router as jobs_publish_due_router
 from routes.email_systeme_io import router as systeme_router
 from routes.systeme_sync import router as systeme_sync_router
-from routes.systeme_webhooks import router as systeme_webhooks_router
+# Legacy unsigned commercial webhook router intentionally not mounted (A.9.3).
 from routes.email_analytics_dashboard import router as email_analytics_router
 from routes.lead_engine_ai import router as lead_engine_ai_router
 #from routes import planner_make
@@ -184,11 +184,11 @@ app.include_router(coach_profile_router)
 app.include_router(coach_ia_router)
 app.include_router(admin_ia_quotas_router)
 app.include_router(admin_trial_shield_router)
-app.include_router(systemeio_webhook_router)
+app.include_router(systemeio_secure_webhook_router)
 app.include_router(jobs_publish_due_router)
 app.include_router(systeme_router)
 app.include_router(systeme_sync_router)
-app.include_router(systeme_webhooks_router)
+# Legacy /systeme-webhooks/events intentionally not mounted (A.9.3).
 app.include_router(email_analytics_router)
 app.include_router(lead_engine_ai_router)
 #app.include_router(planner_make.router)

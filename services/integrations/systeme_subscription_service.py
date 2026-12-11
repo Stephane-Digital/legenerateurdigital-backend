@@ -291,24 +291,17 @@ def cancel_subscription_for_user(
         reason=reason,
     )
 
-    if _normalize_cancel_mode(cancel_mode) == 'immediate':
-        local = sync_local_subscription_state(
-            db,
-            user_id=user_id,
-            plan=DEFAULT_PLAN,
-            reset_usage=True,
-            source='auth_cancel_immediate',
-        )
-    else:
-        local = {
-            'ok': True,
-            'user_id': user_id,
-            'plan': base_plan,
-            'tokens_limit': _limit_for_plan(base_plan),
-            'quota_features_updated': [],
-            'reset_usage': False,
-            'source': 'auth_cancel_end_of_period_pending_webhook',
-        }
+    # The remote request acknowledgement is not proof of effective cancellation.
+    # Do not grant a fresh Essentiel quota, or reset usage, on this path.
+    local = {
+        'ok': True,
+        'user_id': user_id,
+        'plan': base_plan,
+        'tokens_limit': _limit_for_plan(base_plan),
+        'quota_features_updated': [],
+        'reset_usage': False,
+        'source': 'auth_cancel_pending_verified_event',
+    }
 
     return {
         'ok': True,

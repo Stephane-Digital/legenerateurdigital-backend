@@ -33,6 +33,7 @@ MIGRATIONS = [
     "2026_12_11_trial_shield_a6.sql",
     "2026_12_11_trial_shield_a7.sql",
     "2026_12_11_trial_shield_a8.sql",
+    "2026_12_11_systemeio_signed_events_a9_3.sql",
 ]
 
 

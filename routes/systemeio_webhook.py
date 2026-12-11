@@ -656,8 +656,8 @@ async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
         raise
     except Exception as e:
         db.rollback()
-        print("❌ WEBHOOK ERROR:", repr(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        print("❌ WEBHOOK ERROR:", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Impossible de traiter cet événement.")
 
 
 @router.post("")
@@ -689,8 +689,8 @@ async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depen
         raise
     except Exception as e:
         db.rollback()
-        print("❌ WEBHOOK TEST ERROR:", repr(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        print("❌ WEBHOOK TEST ERROR:", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Impossible de traiter cet événement.")
 
 
 @router.get("/version")

@@ -158,6 +158,33 @@ class IsolatedPostgresTests(unittest.TestCase):
                          Response(),admin_id=1,db=db)
         self.assertEqual(submit("ci-review","enforce").status_code,200)
 
+    def test_signed_payment_id_dedup_concurrent(self):
+        from services.systemeio_signed_event_service import Event, record_event
+        from datetime import datetime, timezone
+        from dataclasses import replace
+        event=Event(kind="payment",business_key="payment:900001",
+                    disposition="payment_candidate",subject_key="a"*64,
+                    customer_id=1,order_id=2,order_item_id=3,price_plan_id=50,
+                    plan="pro",subscription_id=4,payment_id=900001,
+                    paid_at=datetime(2026,12,1,tzinfo=timezone.utc),amount_total=6700)
+        barrier=Barrier(2)
+        def run(message,digest):
+            with SessionLocal() as db:
+                barrier.wait(timeout=10)
+                result=record_event(db,event,message,digest)
+                db.commit()
+                return result
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(run,"payment-message-a","a"*64)
+            b=pool.submit(run,"payment-message-b","b"*64)
+            self.assertEqual(sorted([a.result(timeout=30),b.result(timeout=30)]),["captured","duplicate"])
+        with SessionLocal() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM public.lgd_sio_signed_events WHERE payment_id=900001")).scalar_one(),1)
+            with self.assertRaises(HTTPException) as ctx:
+                record_event(db,replace(event,amount_total=1),"payment-message-c","c"*64)
+            self.assertEqual(ctx.exception.status_code,409)
+            db.rollback()
+
     def test_concurrent_aliases_one_grant(self):
         barrier=Barrier(2)
         def run(email, aid):

@@ -6,6 +6,7 @@ accept it from the caller. No raw phone number or OTP is stored.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 
@@ -56,12 +57,24 @@ def start_trial_sms(session_factory, *, activation_id: int, phone: str, trusted_
     config = provider.live_config()
     normalized = normalize_phone(phone)
     activation_key, phone_key = _keys(activation_id, normalized)
-    if not trusted_ip:
-        raise HTTPException(503, detail="Vérification SMS indisponible.")
-    ip_key = pseudonym(_secret(), "sms_ip", trusted_ip)
+    try:
+        addr = ipaddress.ip_address(trusted_ip)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        if not addr.is_global or addr.is_multicast or addr.is_reserved or "%" in str(addr):
+            raise ValueError("Untrusted address")
+    except (ValueError, TypeError):
+        raise HTTPException(503, detail="Vérification SMS indisponible.") from None
+    ip_key = pseudonym(_secret(), "sms_ip", addr.compressed)
     with session_factory() as db:
         with db.begin():
             db.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": _BUDGET_LOCK})
+            already_granted = db.execute(text("""
+                SELECT EXISTS (SELECT 1 FROM public.trial_shield_phone_grants
+                    WHERE phone_key=:phone OR activation_key=:activation)
+            """), {"phone":phone_key,"activation":activation_key}).scalar_one()
+            if already_granted:
+                raise HTTPException(403, detail="Un essai a déjà été associé à cette vérification. Contacte le support LGD.")
             counts = db.execute(text("""
                 SELECT COUNT(*) AS total,
                   COUNT(*) FILTER (WHERE phone_key=:phone) AS phone_count,

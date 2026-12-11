@@ -4,7 +4,7 @@ Only the budgeted orchestration service may invoke the private provider methods.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 import re
 
@@ -20,7 +20,7 @@ _SID = re.compile(r"VE[0-9a-fA-F]{32}")
 class VerifyConfig:
     service_sid: str
     api_key: str
-    api_secret: str
+    api_secret: str = field(repr=False)
     daily_limit: int
 
 

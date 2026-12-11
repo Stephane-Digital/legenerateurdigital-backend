@@ -60,12 +60,43 @@ class SmsTests(unittest.TestCase):
     def test_budget_limit_before_provider(self, start, _secret, _config):
         factory=MagicMock()
         db=factory.return_value.__enter__.return_value
+        db.execute.return_value.scalar_one.return_value=False
         db.execute.return_value.mappings.return_value.one.return_value={
             "total":10,"phone_count":0,"activation_count":0,"ip_count":0,"recent":0,"other_recent":0}
         with self.assertRaises(HTTPException) as ctx:
             phone.start_trial_sms(factory,activation_id=1,phone=NUMBER,trusted_ip="8.8.8.8")
         self.assertEqual(ctx.exception.status_code,429)
         start.assert_not_called()
+
+    @patch.object(provider,"live_config",return_value=CONFIG)
+    @patch.object(phone,"_secret",return_value=b"x"*32)
+    @patch.object(provider,"_start")
+    def test_preexisting_grant_no_sms(self, start, _secret, _config):
+        factory=MagicMock()
+        db=factory.return_value.__enter__.return_value
+        db.execute.return_value.scalar_one.return_value=True
+        with self.assertRaises(HTTPException) as ctx:
+            phone.start_trial_sms(factory,activation_id=1,phone=NUMBER,trusted_ip="8.8.8.8")
+        self.assertEqual(ctx.exception.status_code,403)
+        start.assert_not_called()
+
+    @patch.object(provider,"live_config",return_value=CONFIG)
+    @patch.object(phone,"_secret",return_value=b"x"*32)
+    @patch.object(provider,"_start")
+    def test_reservation_transaction_exits_before_provider_call(self, start, _secret, _config):
+        factory=MagicMock()
+        db=factory.return_value.__enter__.return_value
+        tx=db.begin.return_value
+        db.execute.return_value.scalar_one.side_effect=[False,17]
+        db.execute.return_value.mappings.return_value.one.return_value={
+            "total":0,"phone_count":0,"activation_count":0,"ip_count":0,"recent":0,"other_recent":0}
+        def verify_order(*args):
+            tx.__exit__.assert_called_once_with(None,None,None)
+            raise HTTPException(503,detail="Mock timeout")
+        start.side_effect=verify_order
+        with self.assertRaises(HTTPException):
+            phone.start_trial_sms(factory,activation_id=1,phone=NUMBER,trusted_ip="8.8.8.8")
+        start.assert_called_once()
 
     @patch.object(provider,"live_config",return_value=CONFIG)
     @patch.object(phone,"_secret",return_value=b"x"*32)

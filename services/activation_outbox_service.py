@@ -41,6 +41,14 @@ def dispatch_one(session_factory):
     # held across the network. A subsequent cancellation still blocks activation.
     try:
         with session_factory() as db:
+            # Follow the same subject-lock order as recovery and provisioning.
+            access.lock_activation(db,payload["email"])
+            current=db.execute(text("""
+                SELECT token,used,expires_at FROM activation_tokens WHERE id=:id
+            """),{"id":job["token_id"]}).mappings().one_or_none()
+            if (not current or current["used"] or current["token"]!=payload["token"]
+                    or access._utc(current["expires_at"])<=access._now(db)):
+                raise ValueError("Invitation superseded")
             if access._existing(db,payload["email"]):
                 raise ValueError("Account already exists")
             pending=access._pending(db,payload["email"])

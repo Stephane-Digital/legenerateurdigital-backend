@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 class Verdict:
     applied: str = "allow"
     retry_after: int = 0
+    check_id: int | None = None
 
 
 def _config():
@@ -58,15 +59,28 @@ def _evaluate(db, *, mode, secret, email, activation_id, client_ip):
     # Lock before reading, so two simultaneous requests cannot both claim a
     # new mailbox or exceed a submission limit under READ COMMITTED.
     _lock_signals(db, activation_key, mailbox_key, ip_key)
+    override_id = None
     if mode == "enforce":
         sticky = db.execute(text("""
-            SELECT applied_decision FROM public.trial_shield_checks
+            SELECT id, applied_decision FROM public.trial_shield_checks
             WHERE activation_key = :key AND applied_decision IN ('review', 'deny')
               AND created_at >= clock_timestamp() - INTERVAL '30 days'
             ORDER BY id DESC LIMIT 1
-        """), {"key": activation_key}).scalar_one_or_none()
+        """), {"key": activation_key}).mappings().one_or_none()
         if sticky:
-            return Verdict(sticky)
+            check_id = int(sticky["id"])
+            if sticky["applied_decision"] == "deny":
+                return Verdict("deny", check_id=check_id)
+            event = db.execute(text("""
+                SELECT id, action, expires_at > clock_timestamp() AS active
+                FROM public.trial_shield_review_events
+                WHERE check_id = :id ORDER BY id DESC LIMIT 1
+            """), {"id": check_id}).mappings().one_or_none()
+            if event and event["action"] == "deny":
+                return Verdict("deny", check_id=check_id)
+            if not event or event["action"] != "allow" or not event["active"]:
+                return Verdict("review", check_id=check_id)
+            override_id = int(event["id"])
 
     # Use one statement timestamp for all windows, after acquiring locks.
     mailbox = db.execute(text("""
@@ -94,30 +108,41 @@ def _evaluate(db, *, mode, secret, email, activation_id, client_ip):
                   ip_grants_24h=int(ip["grants_day"]) if ip else None,
                   ip_grants_7d=int(ip["grants_week"]) if ip else None)
 
-    applied = risk.decision if mode == "enforce" else "allow"
+    # An administrative exception can resolve a review, never a prior-grant
+    # denial, rate limit, invalid activation or mandatory Turnstile failure.
+    reasons = list(risk.reasons)
+    recommended = risk.decision
+    if override_id is not None and recommended in {"review", "allow"}:
+        recommended = "allow"
+        reasons.append("admin_review_authorized")
+    else:
+        override_id = None
+    applied = recommended if mode == "enforce" else "allow"
     # Repeated throttled requests do not create rows or extend the window.
     # This also bounds the ledger for the same mailbox or trusted IP.
     if applied == "rate_limited":
         return Verdict(applied, risk.retry_after)
 
-    db.execute(text("""
+    check_id = db.execute(text("""
         INSERT INTO public.trial_shield_checks
         (activation_key, mailbox_key, ip_key, email_signal, mode, policy_version,
          risk_score, recommended_decision, applied_decision, reason_codes,
          prior_mailbox_grants, mailbox_attempts_10m, ip_attempts_10m, ip_attempts_24h,
-         ip_grants_24h, ip_grants_7d)
+         ip_grants_24h, ip_grants_7d, review_event_id)
         VALUES (:activation, :mailbox, :ip, :signal, :mode, :version, :score,
                 :recommended, :applied, CAST(:reasons AS JSONB),
-                :grants, :recent, :ip_recent, :ip_daily, :ip_grants_day, :ip_grants_week)
+                :grants, :recent, :ip_recent, :ip_daily, :ip_grants_day, :ip_grants_week, :event_id)
+        RETURNING id
     """), {"activation": activation_key, "mailbox": mailbox_key, "ip": ip_key,
            "signal": signal, "mode": mode, "version": POLICY_VERSION, "score": risk.score,
-           "recommended": risk.decision, "applied": applied, "reasons": json.dumps(risk.reasons),
+           "recommended": recommended, "applied": applied, "reasons": json.dumps(reasons),
+           "event_id": override_id,
            "grants": int(mailbox["grants"]), "recent": int(mailbox["recent"]),
            "ip_recent": int(ip["recent"]) if ip else None,
            "ip_daily": int(ip["daily"]) if ip else None,
            "ip_grants_day": int(ip["grants_day"]) if ip else None,
-           "ip_grants_week": int(ip["grants_week"]) if ip else None})
-    return Verdict(applied)
+           "ip_grants_week": int(ip["grants_week"]) if ip else None}).scalar_one()
+    return Verdict(applied, check_id=int(check_id))
 
 
 def evaluate_trial_activation(db: Session, *, email: str, activation_id: int,

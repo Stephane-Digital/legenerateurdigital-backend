@@ -300,6 +300,8 @@ def consume_token(payload: ConsumeTokenPayload, request: Request = None, db: Ses
                 message = ("Trop de tentatives récentes. Réessaie plus tard."
                            if code == 429 else
                            "Ton essai nécessite une vérification complémentaire. Contacte le support LGD.")
+                if verdict.check_id is not None:
+                    message += f" Référence : TS-{verdict.check_id}."
                 headers = {"Cache-Control": "private, no-store"}
                 if code == 429:
                     headers["Retry-After"] = str(verdict.retry_after)

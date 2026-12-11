@@ -42,6 +42,7 @@ from routes.ai_quota import router as ai_quota_router
 from routes.coach_ia import router as coach_ia_router
 from routes.coach_profile import router as coach_profile_router
 from routes.admin_ia_quotas import router as admin_ia_quotas_router
+from routes.admin_trial_shield import router as admin_trial_shield_router
 from routes.systemeio_webhook import router as systemeio_webhook_router
 from routes.social_connections import router as social_connections_router
 from routes.jobs_publish_due import router as jobs_publish_due_router
@@ -182,6 +183,7 @@ app.include_router(ai_quota_router)
 app.include_router(coach_profile_router)
 app.include_router(coach_ia_router)
 app.include_router(admin_ia_quotas_router)
+app.include_router(admin_trial_shield_router)
 app.include_router(systemeio_webhook_router)
 app.include_router(jobs_publish_due_router)
 app.include_router(systeme_router)

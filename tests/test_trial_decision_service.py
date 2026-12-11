@@ -12,6 +12,8 @@ class DecisionServiceTests(unittest.TestCase):
         self.db = MagicMock()
         self.result = self.db.execute.return_value
         self.result.scalar_one_or_none.return_value = None
+        self.result.scalar_one.return_value = 41
+        self.result.mappings.return_value.one_or_none.return_value = None
         self.result.mappings.return_value.one.return_value = {"grants": 0, "recent": 0}
         self.signal = patch.object(service, "classify_email_domain", return_value="email_domain_not_listed")
         self.classify = self.signal.start()
@@ -55,9 +57,34 @@ class DecisionServiceTests(unittest.TestCase):
         self.assertEqual(self.evaluate().applied, "deny")
 
     def test_sticky_review(self):
-        self.result.scalar_one_or_none.return_value = "review"
+        self.result.mappings.return_value.one_or_none.side_effect = [
+            {"id": 8, "applied_decision": "review"}, None]
+        verdict = self.evaluate()
+        self.assertEqual((verdict.applied, verdict.check_id), ("review", 8))
+        self.assertEqual(self.db.execute.call_count, 4)
+
+    def test_active_override_allows_review(self):
+        self.classify.return_value = "disposable_email_domain"
+        self.result.mappings.return_value.one_or_none.side_effect = [
+            {"id": 8, "applied_decision": "review"}, {"id": 9, "action": "allow", "active": True}]
+        self.assertEqual(self.evaluate().applied, "allow")
+        self.assertEqual(self.db.execute.call_args.args[1]["event_id"], 9)
+
+    def test_override_cannot_bypass_duplicate(self):
+        self.result.mappings.return_value.one_or_none.side_effect = [
+            {"id": 8, "applied_decision": "review"}, {"id": 9, "action": "allow", "active": True}]
+        self.result.mappings.return_value.one.return_value = {"grants": 1, "recent": 1}
+        self.assertEqual(self.evaluate().applied, "deny")
+
+    def test_expired_override_returns_review(self):
+        self.result.mappings.return_value.one_or_none.side_effect = [
+            {"id": 8, "applied_decision": "review"}, {"id": 9, "action": "allow", "active": False}]
         self.assertEqual(self.evaluate().applied, "review")
-        self.assertEqual(self.db.execute.call_count, 3)
+
+    def test_revoked_override_returns_review(self):
+        self.result.mappings.return_value.one_or_none.side_effect = [
+            {"id": 8, "applied_decision": "review"}, {"id": 9, "action": "revoke", "active": False}]
+        self.assertEqual(self.evaluate().applied, "review")
 
     def test_limited_does_not_append(self):
         self.result.mappings.return_value.one.return_value = {"grants": 1, "recent": 3}

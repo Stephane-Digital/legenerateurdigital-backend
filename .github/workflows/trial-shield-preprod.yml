@@ -1,0 +1,65 @@
+name: Trial Shield - preproduction
+on:
+  push:
+    branches:
+      - test/ter-4-2-a-trial-expiration
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-tests:
+    if: github.ref == 'refs/heads/test/ter-4-2-a-trial-expiration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: lgd_test
+          POSTGRES_PASSWORD: local_ci_only
+          POSTGRES_DB: lgd_trial_shield_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lgd_test -d lgd_trial_shield_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql+psycopg2://lgd_test:local_ci_only@127.0.0.1:5432/lgd_trial_shield_ci
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: lgd_test
+      PGPASSWORD: local_ci_only
+      PGDATABASE: lgd_trial_shield_ci
+      JWT_SECRET: local-ci-fake-jwt-secret-not-for-production
+      ADMIN_API_KEY: local-ci-fake-admin-api-key-not-for-production
+      LGD_ADMIN_KEY: local-ci-fake-admin-key-not-for-production
+      ACCESS_TOKEN_EXPIRE_MINUTES: "60"
+      BACKEND_URL: http://127.0.0.1:8000
+      FRONTEND_URL: http://127.0.0.1:3000
+      OPENAI_API_KEY: local-ci-fake-openai-key
+      LGD_TRIAL_SHIELD_MODE: "off"
+      LGD_TRIAL_TURNSTILE_MODE: "off"
+      LGD_TRIAL_SHIELD_IP_MODE: "off"
+      LGD_TRIAL_SMS_MODE: "off"
+      LGD_TRIAL_SMS_ALLOW_PAID: "false"
+      LGD_TRIAL_SHIELD_HMAC_SECRET: local-ci-fake-hmac-secret-not-for-production
+      LGD_PREPROD_ISOLATED: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install existing backend dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Compile Python sources
+        run: python -m compileall -q routes services tests scripts/preprod
+      - name: Run existing automated tests
+        run: python -m unittest discover -s tests -v
+      - name: Apply migrations and run isolated PostgreSQL integration
+        if: success() || failure()
+        run: python scripts/preprod/run_trial_shield_integration.py

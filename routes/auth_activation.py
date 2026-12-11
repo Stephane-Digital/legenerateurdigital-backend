@@ -16,6 +16,7 @@ from services.auth_service import (
     hash_password,
 )
 from services.activation_policy import validate_activation, token_is_valid, validate_password
+from services.trial_shield_service import observe_trial_activation
 
 router = APIRouter(prefix="/auth", tags=["Auth Activation"])
 
@@ -281,6 +282,8 @@ def consume_token(payload: ConsumeTokenPayload, db: Session = Depends(get_db)):
         access_type, plan = validate_activation(
             record, pending, existing_user=bool(_find_existing_user_id(db, token_email))
         )
+        if access_type == "trial":
+            observe_trial_activation(db, email=token_email, activation_id=int(record["id"]))
         user = _activate_new_user(
             db=db,
             email=token_email,

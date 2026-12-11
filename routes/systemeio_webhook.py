@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from database import get_db
+from routes.auth import get_current_user
 from config.settings import settings
 from services.ai_quota_service import sync_plan_quotas
 from services.user_entitlements import clear_plan_override
@@ -603,6 +604,14 @@ def _process_event(*, db: Session, event: str, payload: dict) -> dict:
     return {"status": "ignored", "event": event, "email": email}
 
 
+def _public_webhook_result(result: dict) -> dict:
+    # Never disclose the emailed bearer link or provider response to a webhook caller.
+    safe = {k: result[k] for k in ("status", "reason", "plan", "event") if k in result}
+    if isinstance(result.get("email_delivery"), dict):
+        safe["email_sent"] = result["email_delivery"].get("sent") is True
+    return safe
+
+
 async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
     try:
         raw = await request.body()
@@ -641,7 +650,7 @@ async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
             headers=_safe_headers_for_log(request),
         )
 
-        return _process_event(db=db, event=event, payload=payload)
+        return _public_webhook_result(_process_event(db=db, event=event, payload=payload))
 
     except HTTPException:
         raise
@@ -662,7 +671,9 @@ async def systemeio_webhook(request: Request, db: Session = Depends(get_db)):
 
 
 @router.post("/test")
-async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depends(get_db)):
+async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    if not user.get("is_admin", False):
+        raise HTTPException(403, detail="Accès administrateur requis")
     try:
         inferred_event = _infer_event_from_payload(data.payload, data.event)
         extracted_email = _extract_email(data.payload)
@@ -673,7 +684,7 @@ async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depen
             payload=data.payload,
             headers={"source": "manual_test_endpoint"},
         )
-        return _process_event(db=db, event=data.event, payload=data.payload)
+        return _public_webhook_result(_process_event(db=db, event=data.event, payload=data.payload))
     except HTTPException:
         raise
     except Exception as e:

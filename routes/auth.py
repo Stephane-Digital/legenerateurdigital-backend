@@ -97,74 +97,9 @@ def _update_existing_user_password(
 
 
 @router.post("/register")
-def register_user(payload: UserCreate, db: Session = Depends(get_db)):
-    email = (payload.email or "").strip().lower()
-    full_name = getattr(payload, "full_name", None)
-
-    pending = get_pending_access(db, email=email)
-    if not pending:
-        raise HTTPException(
-            status_code=403,
-            detail="Accès non activé. Passe d'abord par l’offre d’essai ou d’achat LGD."
-        )
-
-    plan = str(pending.get("plan") or "trial").lower()
-
-    try:
-        existing_user = _find_existing_user_by_email(db, email=email)
-
-        if existing_user:
-            if pending.get("access_type") == "trial":
-                raise HTTPException(409, detail="Compte existant. Connectez-vous ou utilisez la réinitialisation du mot de passe.")
-            user_id = int(existing_user["id"])
-
-            # USER EXISTE DÉJÀ → mise à jour mot de passe + resynchronisation
-            _update_existing_user_password(
-                db=db,
-                user_id=user_id,
-                raw_password=payload.password,
-                full_name=full_name or pending.get("full_name"),
-            )
-            sync_plan_quotas(db=db, user_id=user_id, plan=plan)
-            mark_pending_access_active(db=db, email=email)
-            db.commit()
-
-            return {
-                "message": "Compte existant resynchronisé",
-                "user_id": user_id,
-                "plan": plan,
-                "access_type": pending.get("access_type"),
-                "existing_user": True,
-            }
-
-        created = create_user_account(
-            db=db,
-            email=email,
-            password=payload.password,
-            full_name=full_name or pending.get("full_name"),
-        )
-
-        user_id = int(created["id"])
-
-        sync_plan_quotas(db=db, user_id=user_id, plan=plan)
-        mark_pending_access_active(db=db, email=email)
-
-        db.commit()
-
-        return {
-            "message": "Compte activé",
-            "user_id": user_id,
-            "plan": plan,
-            "access_type": pending.get("access_type"),
-            "existing_user": False,
-        }
-    except HTTPException:
-        db.rollback()
-        raise
-    except Exception as e:
-        db.rollback()
-        print("REGISTER ERROR:", repr(e))
-        raise HTTPException(status_code=500, detail="Erreur interne lors de l’activation du compte")
+def register_user(payload: UserCreate):
+    # Keep the legacy route, but it can no longer create or modify any account.
+    raise HTTPException(403, detail="Utilisez le lien sécurisé reçu par email pour activer votre compte LGD.")
 
 
 @router.post("/login")

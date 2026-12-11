@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -16,16 +15,16 @@ from services.auth_service import (
     create_access_token,
     hash_password,
 )
-from services.pending_access_service import (
-    get_pending_access,
-    mark_pending_access_active,
-)
+from services.activation_policy import validate_activation, token_is_valid, validate_password
 
 router = APIRouter(prefix="/auth", tags=["Auth Activation"])
 
 
-class ConsumeTokenPayload(BaseModel):
+class ActivationTokenPayload(BaseModel):
     token: str
+
+
+class ConsumeTokenPayload(ActivationTokenPayload):
     email: Optional[str] = None
     full_name: Optional[str] = None
     password: Optional[str] = None
@@ -34,54 +33,8 @@ class ConsumeTokenPayload(BaseModel):
 # ============================================================
 # 🔐 Activation tokens — schema guard
 # ============================================================
-def _ensure_activation_tokens_table(db: Session) -> None:
-    db.execute(
-        text(
-            """
-            CREATE TABLE IF NOT EXISTS activation_tokens (
-                id SERIAL PRIMARY KEY,
-                email TEXT NOT NULL,
-                token TEXT UNIQUE NOT NULL,
-                access_type TEXT NULL,
-                plan TEXT NULL,
-                expires_at TIMESTAMP NOT NULL,
-                used BOOLEAN NOT NULL DEFAULT FALSE,
-                used_at TIMESTAMP NULL,
-                created_at TIMESTAMP NOT NULL DEFAULT NOW()
-            )
-            """
-        )
-    )
-    db.execute(
-        text(
-            """
-            CREATE INDEX IF NOT EXISTS ix_activation_tokens_email
-            ON activation_tokens (email)
-            """
-        )
-    )
-    db.execute(
-        text(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS ix_activation_tokens_token
-            ON activation_tokens (token)
-            """
-        )
-    )
-    db.execute(
-        text(
-            """
-            ALTER TABLE activation_tokens
-            ALTER COLUMN created_at SET DEFAULT NOW()
-            """
-        )
-    )
-    db.flush()
-
-
+# Activation tables are provisioned by the existing webhook flow.
 def _get_token_metadata(db: Session, token_value: str) -> dict[str, Any] | None:
-    _ensure_activation_tokens_table(db)
-
     clean_token = str(token_value or "").strip()
     if not clean_token:
         return None
@@ -102,22 +55,10 @@ def _get_token_metadata(db: Session, token_value: str) -> dict[str, Any] | None:
 
 
 def _is_token_valid(row: dict[str, Any] | None) -> bool:
-    if not row:
-        return False
-
-    if bool(row.get("used")):
-        return False
-
-    expires_at = row.get("expires_at")
-    if isinstance(expires_at, datetime) and expires_at < datetime.utcnow():
-        return False
-
-    return True
+    return token_is_valid(row)
 
 
 def _lock_token_for_consumption(db: Session, token_value: str) -> dict[str, Any] | None:
-    _ensure_activation_tokens_table(db)
-
     clean_token = str(token_value or "").strip()
     if not clean_token:
         return None
@@ -143,7 +84,7 @@ def _lock_token_for_consumption(db: Session, token_value: str) -> dict[str, Any]
 
 
 def _mark_token_used(db: Session, token_id: int) -> None:
-    db.execute(
+    result = db.execute(
         text(
             """
             UPDATE activation_tokens
@@ -155,6 +96,8 @@ def _mark_token_used(db: Session, token_id: int) -> None:
         ),
         {"token_id": int(token_id)},
     )
+    if result.rowcount != 1:
+        raise HTTPException(409, detail="Lien déjà utilisé.")
     db.flush()
 
 
@@ -192,51 +135,6 @@ def _find_existing_user_id(db: Session, email: str) -> int | None:
     if not row:
         return None
     return int(row["id"])
-
-
-def _update_existing_user(
-    db: Session,
-    *,
-    user_id: int,
-    password: str,
-    full_name: str | None,
-    plan: str,
-) -> int:
-    columns = _users_columns(db)
-    password_col = _password_column(columns)
-    hashed = hash_password(password)
-
-    updates = [f"{password_col} = :password_value"]
-    params: dict[str, Any] = {
-        "uid": int(user_id),
-        "password_value": hashed,
-    }
-
-    clean_full_name = str(full_name or "").strip()
-    if clean_full_name:
-        if "full_name" in columns:
-            updates.append("full_name = :full_name")
-            params["full_name"] = clean_full_name
-        elif "name" in columns:
-            updates.append("name = :full_name")
-            params["full_name"] = clean_full_name
-
-    if "plan" in columns:
-        updates.append("plan = :plan")
-        params["plan"] = plan
-
-    if "is_active" in columns:
-        updates.append("is_active = TRUE")
-
-    if "updated_at" in columns:
-        updates.append("updated_at = NOW()")
-
-    db.execute(
-        text(f"UPDATE users SET {', '.join(updates)} WHERE id = :uid"),
-        params,
-    )
-    db.flush()
-    return int(user_id)
 
 
 def _create_new_user(
@@ -304,44 +202,34 @@ def _create_new_user(
     return int(row["id"])
 
 
-def _activate_or_sync_user(
-    db: Session,
-    *,
-    email: str,
-    password: str,
-    full_name: str | None,
-    plan: str,
-) -> dict[str, Any]:
-    existing_user_id = _find_existing_user_id(db, email)
+def _pending_for_activation(db: Session, email: str, *, lock: bool = False):
+    # No DDL, commit or status change during validation.
+    sql = """
+        SELECT id, email, full_name, status, access_type, plan, starts_at, ends_at
+        FROM pending_access WHERE email = :email
+    """
+    if lock:
+        sql += " FOR UPDATE"
+    return db.execute(text(sql), {"email": email}).mappings().one_or_none()
 
-    if existing_user_id:
-        user_id = _update_existing_user(
-            db=db,
-            user_id=existing_user_id,
-            password=password,
-            full_name=full_name,
-            plan=plan,
-        )
-        existing_user = True
-    else:
-        user_id = _create_new_user(
-            db=db,
-            email=email,
-            password=password,
-            full_name=full_name,
-            plan=plan,
-        )
-        existing_user = False
 
-    sync_plan_quotas(db=db, user_id=int(user_id), plan=plan)
-    mark_pending_access_active(db=db, email=email)
-
+def _activate_new_user(db: Session, *, email: str, password: str, full_name: str | None,
+                       plan: str, pending, access_type: str) -> dict[str, Any]:
+    # Caller holds pending_access row lock. Existing accounts must use login/reset.
+    user_id = _create_new_user(db=db, email=email, password=password, full_name=full_name, plan=plan)
+    sync_plan_quotas(db=db, user_id=user_id, plan=plan)
+    result = db.execute(text("""
+        UPDATE pending_access SET status = :active, updated_at = NOW()
+        WHERE id = :id AND status = :pending
+    """), {"id": pending["id"], "pending": access_type + "_pending",
+           "active": access_type + "_active"})
+    if result.rowcount != 1:
+        raise HTTPException(409, detail="Accès modifié. Recommencez la vérification.")
     user = _fetch_user_by_identity(db, user_id=user_id, email=email)
     if not user:
-        raise HTTPException(status_code=500, detail="Compte créé mais utilisateur introuvable.")
-
-    user["plan"] = user.get("plan") or plan
-    user["existing_user"] = existing_user
+        raise HTTPException(500, detail="Impossible de finaliser le compte.")
+    user["plan"] = plan
+    user["existing_user"] = False
     return user
 
 
@@ -349,29 +237,26 @@ def _activate_or_sync_user(
 # 🌐 API
 # ============================================================
 @router.get("/activate-token")
-def activate_token(token: str, db: Session = Depends(get_db)):
-    record = _get_token_metadata(db, token)
+def legacy_activate_token():
+    raise HTTPException(405, detail="Rechargez la page d'activation LGD.")
+
+
+@router.post("/activate-token")
+def activate_token(payload: ActivationTokenPayload, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    record = _get_token_metadata(db, payload.token)
     if not _is_token_valid(record):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Token invalide, expiré ou déjà utilisé.",
-        )
-
-    pending = get_pending_access(db, email=str(record["email"]))
-    if not pending:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Accès associé introuvable ou expiré.",
-        )
-
+        raise HTTPException(400, detail="Lien invalide, expiré ou déjà utilisé.")
+    email = str(record["email"] or "").strip().lower()
+    pending = _pending_for_activation(db, email)
+    access_type, plan = validate_activation(record, pending, existing_user=bool(_find_existing_user_id(db, email)))
     return {
         "valid": True,
-        "email": record["email"],
-        "access_type": record.get("access_type"),
-        "plan": record.get("plan"),
-        "expires_at": record["expires_at"].isoformat() if record.get("expires_at") else None,
-        "used": bool(record.get("used")),
-        "pending": pending,
+        "email": email,
+        "access_type": access_type,
+        "plan": plan,
+        "expires_at": record["expires_at"].isoformat(),
+        "used": False,
     }
 
 
@@ -388,52 +273,24 @@ def consume_token(payload: ConsumeTokenPayload, db: Session = Depends(get_db)):
         token_email = str(record["email"] or "").strip().lower()
         payload_email = str(payload.email or "").strip().lower()
         if payload_email and payload_email != token_email:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Ce token ne correspond pas à cet email.",
-            )
-
-        pending = get_pending_access(db, email=token_email)
-        if not pending:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Accès associé introuvable ou expiré.",
-            )
-
-        plan = str(record.get("plan") or pending.get("plan") or "trial").strip().lower()
-        access_type = str(record.get("access_type") or pending.get("access_type") or "trial").strip().lower()
-        if access_type != pending.get("access_type"):
-            raise HTTPException(403, detail="Lien d'activation obsolète.")
-        if access_type == "trial" and _find_existing_user_id(db, token_email):
-            raise HTTPException(409, detail="Compte existant. Connectez-vous ou utilisez la réinitialisation du mot de passe.")
-
-        _mark_token_used(db, int(record["id"]))
+            raise HTTPException(403, detail="Ce lien ne correspond pas à cet email.")
 
         raw_password = str(payload.password or "")
-        if not raw_password:
-            db.commit()
-            return {
-                "status": "ok",
-                "message": "Token consommé.",
-                "email": token_email,
-                "access_type": access_type,
-                "plan": plan,
-                "auto_login": False,
-            }
-
-        if len(raw_password) < 6:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Le mot de passe doit contenir au moins 6 caractères.",
-            )
-
-        user = _activate_or_sync_user(
+        validate_password(raw_password)
+        pending = _pending_for_activation(db, token_email, lock=True)
+        access_type, plan = validate_activation(
+            record, pending, existing_user=bool(_find_existing_user_id(db, token_email))
+        )
+        user = _activate_new_user(
             db=db,
             email=token_email,
             password=raw_password,
             full_name=payload.full_name or pending.get("full_name"),
             plan=plan,
+            pending=pending,
+            access_type=access_type,
         )
+        _mark_token_used(db, int(record["id"]))
 
         access_token = create_access_token(
             {
@@ -442,8 +299,6 @@ def consume_token(payload: ConsumeTokenPayload, db: Session = Depends(get_db)):
                 "user_id": user["id"],
             }
         )
-
-        db.commit()
 
         response = JSONResponse(
             {
@@ -476,6 +331,8 @@ def consume_token(payload: ConsumeTokenPayload, db: Session = Depends(get_db)):
             max_age=60 * 60 * 24 * 7,
             path="/",
         )
+        response.headers["Cache-Control"] = "private, no-store"
+        db.commit()
         return response
 
     except HTTPException:
@@ -483,5 +340,5 @@ def consume_token(payload: ConsumeTokenPayload, db: Session = Depends(get_db)):
         raise
     except Exception as exc:
         db.rollback()
-        print("CONSUME_TOKEN_ERROR:", repr(exc))
-        raise HTTPException(status_code=500, detail=str(exc))
+        print("CONSUME_TOKEN_ERROR:", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Impossible de finaliser le compte.")

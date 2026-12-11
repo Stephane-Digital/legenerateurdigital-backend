@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import get_db
+from services.ai_generation_access import require_generation_access
 from routes.auth import get_current_user
 from services.content_engine_service import generate_social_caption, rewrite_text
 from services.ai_quota_service import get_or_create_quota, update_quota
@@ -161,6 +162,7 @@ def ai_rewrite_text(
     if not payload.text or not payload.text.strip():
         raise HTTPException(status_code=400, detail="Le texte ne peut pas être vide.")
 
+    require_generation_access(db, _user_id(user))
     result = rewrite_text(
         text=payload.text,
         tone=payload.tone,
@@ -183,6 +185,7 @@ def ai_generate_caption(
         raise HTTPException(status_code=400, detail="Le contexte de génération est vide.")
 
     user_id = _user_id(user)
+    require_generation_access(db, user_id)
     effective_plan = _effective_plan(db, user)
 
     # ✅ Quota global centralisé LGD

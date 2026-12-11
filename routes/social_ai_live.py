@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import get_db
+from services.ai_generation_access import require_generation_access
 from routes.auth import get_current_user
 from services.ai_quota_service import get_or_create_quota, update_quota
 from services.social_ai_live_service import (
@@ -193,6 +194,7 @@ def social_ai_live_generate(
 
     data = _payload_to_dict(payload)
 
+    require_generation_access(db, _user_id(user))
     try:
         result = generate_social_ai_live(data)
     except SocialAILiveError as exc:
@@ -222,6 +224,7 @@ def social_ai_live_plan_90_days(
     data = _payload_to_dict(payload)
     data["days"] = 90
 
+    require_generation_access(db, _user_id(user))
     try:
         result = generate_social_ai_90_day_plan(data)
     except SocialAILiveError as exc:
@@ -250,6 +253,7 @@ def social_ai_live_generate_day(
 
     data = _payload_to_dict(payload)
 
+    require_generation_access(db, _user_id(user))
     try:
         result = generate_social_ai_day_from_plan(data)
     except SocialAILiveError as exc:

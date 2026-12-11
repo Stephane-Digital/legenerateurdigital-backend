@@ -5,6 +5,7 @@ from database import get_db
 from routes.auth import get_current_user
 from services.ai_quota_service import get_or_create_quota, update_quota
 from services.user_entitlements import get_effective_plan, get_plan_state
+from services.ai_generation_access import generation_access
 from services.ai_quota_service import (
     _query_quota, _get_limit, _get_used, _get_plan, _today_key,
     _default_limit_for_plan, _daily_limit_for_plan, _next_midnight_utc,
@@ -310,7 +311,8 @@ def _surveillance_snapshot(db: Session, user):
     monthly_remaining = max(0, limit - used)
     daily_remaining = max(0, daily_limit - daily_used)
     available = min(monthly_remaining, daily_remaining)
-    inactive = base == "canceled" or effective == "canceled"
+    access = generation_access(db, uid, state=state)
+    inactive = not access["allowed"]
     if inactive:
         available = 0
     scope = "subscription" if inactive else (
@@ -348,6 +350,8 @@ def _surveillance_snapshot(db: Session, user):
         "daily_level": daily_level,
         "limiting_scope": scope,
         "subscription_inactive": inactive,
+        "access_reason": access["reason"],
+        "trial_ends_at": access["trial_ends_at"],
         "next_plan": next_plan,
         "daily_key": day,
         "daily_reset_at": _next_midnight_utc().isoformat(),

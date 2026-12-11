@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from database import get_db
+from services.ai_generation_access import require_generation_access
 from routes.auth import get_current_user
 from services.ai.coach_ai import generate_coach_reply, generate_live_strategist, coach_output_limit
 from services.ai.alex_project_intelligence import detect_explicit_project, explicit_project_switch
@@ -1037,6 +1038,7 @@ def review_strategic_mission(payload: DynamicMissionReviewIn,
     if base == "canceled" or effective not in {"azur", "essentiel", "pro", "ultime"}:
         db.rollback()
         raise HTTPException(status_code=402, detail="Abonnement IA inactif")
+    require_generation_access(db, uid)
     review_slot = db.execute(text("""
         INSERT INTO ia_quota (user_id, feature, plan, tokens_used, credits, reset_at, updated_at)
         VALUES (:uid, 'alex_review_internal', :plan, 1, 8,

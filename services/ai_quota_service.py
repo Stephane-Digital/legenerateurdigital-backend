@@ -5,7 +5,8 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from services.user_entitlements import clear_plan_override, get_effective_plan, set_base_plan
+from services.user_entitlements import clear_plan_override, get_effective_plan, get_plan_state, set_base_plan
+from services.ai_generation_access import require_generation_access
 
 try:
     from models.ia_quota_model import IAQuota as QuotaModel  # type: ignore
@@ -321,18 +322,17 @@ def update_quota(db: Session, user_id: int, amount: int, feature: str = _CANONIC
         QuotaModel.id == global_quota.id
     ).populate_existing().with_for_update().one()
 
-    try:
-        effective_plan, _override = get_effective_plan(db, user_id=int(user_id), base_plan=_get_plan(global_quota))
-        effective_limit = _default_limit_for_plan(effective_plan)
-        if _get_plan(global_quota) != effective_plan or _get_limit(global_quota) != effective_limit:
-            _set_plan(global_quota, effective_plan)
-            _set_limit(global_quota, effective_limit)
-            _set_remaining(global_quota, max(effective_limit - _get_used(global_quota), 0))
-            db.add(global_quota)
-            db.flush()
-            db.refresh(global_quota)
-    except Exception:
-        pass
+    state = get_plan_state(db, user_id=int(user_id), base_plan=_get_plan(global_quota))
+    require_generation_access(db, int(user_id), state=state)
+    effective_plan = state["effective_plan"]
+    effective_limit = _default_limit_for_plan(effective_plan)
+    if _get_plan(global_quota) != effective_plan or _get_limit(global_quota) != effective_limit:
+        _set_plan(global_quota, effective_plan)
+        _set_limit(global_quota, effective_limit)
+        _set_remaining(global_quota, max(effective_limit - _get_used(global_quota), 0))
+        db.add(global_quota)
+        db.flush()
+        db.refresh(global_quota)
 
     plan = _get_plan(global_quota)
     monthly_limit = _get_limit(global_quota)

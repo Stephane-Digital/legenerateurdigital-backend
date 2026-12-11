@@ -402,6 +402,10 @@ def consume_token(payload: ConsumeTokenPayload, db: Session = Depends(get_db)):
 
         plan = str(record.get("plan") or pending.get("plan") or "trial").strip().lower()
         access_type = str(record.get("access_type") or pending.get("access_type") or "trial").strip().lower()
+        if access_type != pending.get("access_type"):
+            raise HTTPException(403, detail="Lien d'activation obsolète.")
+        if access_type == "trial" and _find_existing_user_id(db, token_email):
+            raise HTTPException(409, detail="Compte existant. Connectez-vous ou utilisez la réinitialisation du mot de passe.")
 
         _mark_token_used(db, int(record["id"]))
 

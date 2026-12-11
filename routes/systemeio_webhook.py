@@ -481,6 +481,10 @@ def _process_event(*, db: Session, event: str, payload: dict) -> dict:
     full_name = _extract_full_name(payload)
 
     if _is_trial_event(event, payload):
+        # A form replay must never downgrade an existing account or renew its trial.
+        if _get_user_by_email(db, email):
+            db.commit()
+            return {"status": "ignored", "reason": "trial_existing_account"}
         pending = upsert_pending_access(
             db=db,
             email=email,
@@ -491,6 +495,8 @@ def _process_event(*, db: Session, event: str, payload: dict) -> dict:
             payload=payload,
             duration_days=7,
         )
+        if not pending.get("created"):
+            return {"status": "ignored", "reason": "trial_already_requested"}
 
         token_bundle = _create_activation_package(
             db=db,
@@ -508,20 +514,6 @@ def _process_event(*, db: Session, event: str, payload: dict) -> dict:
             expires_in_hours=48,
             full_name=full_name,
         )
-
-        user_id = _get_user_by_email(db, email)
-        if user_id:
-            sync_plan_quotas(db=db, user_id=int(user_id), plan="trial")
-            mark_pending_access_active(db=db, email=email)
-            db.commit()
-            return {
-                "status": "trial_active_existing_user",
-                "plan": "trial",
-                "email": email,
-                "pending": pending,
-                "email_delivery": email_delivery,
-                **token_bundle,
-            }
 
         db.commit()
         return {

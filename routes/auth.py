@@ -114,6 +114,8 @@ def register_user(payload: UserCreate, db: Session = Depends(get_db)):
         existing_user = _find_existing_user_by_email(db, email=email)
 
         if existing_user:
+            if pending.get("access_type") == "trial":
+                raise HTTPException(409, detail="Compte existant. Connectez-vous ou utilisez la réinitialisation du mot de passe.")
             user_id = int(existing_user["id"])
 
             # USER EXISTE DÉJÀ → mise à jour mot de passe + resynchronisation

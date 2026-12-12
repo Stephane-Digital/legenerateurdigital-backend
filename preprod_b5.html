@@ -47,18 +47,60 @@ if(!challenge){
   el("key").onkeydown=e=>{if(e.key==="Enter")el("start").click()};
 }else{
   el("login").remove();el("test").hidden=false;
-  const fail=()=>{if(!busy){proof="";el("submit").disabled=true;statusText("Vérification indisponible ou expirée. Relance le test.","error")}};
+  const fail=message=>{
+    if(busy)return;
+    proof="";el("submit").disabled=true;
+    statusText(message,"error");
+  };
+  const problem=code=>{
+    const id=typeof code==="string"||typeof code==="number"?String(code):"";
+    if(!/^[0-9]{6}$/.test(id)){fail("Turnstile indisponible (B5-WIDGET).");return true}
+    const tips={
+      "110100":"Vérifie la clé de site du widget TEST.",
+      "110110":"Vérifie la clé de site du widget TEST.",
+      "110200":"Vérifie le domaine Render autorisé dans Cloudflare.",
+      "200500":"Impossible de charger le cadre Cloudflare. Vérifie les filtres du navigateur."
+    };
+    fail("Turnstile "+id+". "+(tips[id]||"Ouvre une nouvelle session."));
+    return true;
+  };
   const script=document.createElement("script");
+  script.nonce=document.currentScript.nonce;
+  script.referrerPolicy="strict-origin";
   script.src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-  script.onerror=fail;
-  script.onload=()=>{try{turnstile.ready(()=>{try{turnstile.render("#widget",{
-    sitekey:"__SITE__",action:"lgd_trial_activation",cData:challenge,theme:"dark",size:el("widget").clientWidth<300?"compact":"flexible",
-    language:"fr","response-field":false,
-    callback:value=>{if(!busy){proof=value;el("submit").disabled=!proof;statusText("Preuve reçue. Lance le contrôle serveur.")}},
-    "error-callback":()=>{fail();return true},"expired-callback":fail,"timeout-callback":fail
-  })}catch{fail()}})}catch{fail()}};
-  document.head.appendChild(script);
+  let loaded=false;
+  const timer=setTimeout(()=>{if(!loaded)fail("Chargement trop long (B5-LOAD). Vérifie l’accès à challenges.cloudflare.com.")},20000);
+  script.onerror=()=>{
+    clearTimeout(timer);
+    fail("Script Cloudflare inaccessible (B5-SCRIPT). Vérifie les filtres du navigateur.");
+  };
+  script.onload=()=>{
+    loaded=true;clearTimeout(timer);
+    if(typeof window.turnstile?.render!=="function"){fail("API Turnstile indisponible (B5-API).");return}
+    statusText("Vérification Cloudflare en cours…");
+    try{
+      window.turnstile.render("#widget",{
+        sitekey:"__SITE__",action:"lgd_trial_activation",cData:challenge,theme:"dark",
+        size:el("widget").clientWidth<300?"compact":"flexible",
+        language:"fr","response-field":false,
+        callback:value=>{
+          if(busy)return;
+          if(!value){fail("Preuve absente (B5-EMPTY).");return}
+          proof=value;el("submit").disabled=false;
+          statusText("Preuve reçue. Lance le contrôle serveur.");
+        },
+        "error-callback":problem,
+        "expired-callback":()=>fail("Preuve expirée (B5-EXPIRED). Ouvre une nouvelle session."),
+        "timeout-callback":()=>fail("Délai du contrôle dépassé (B5-TIMEOUT). Ouvre une nouvelle session."),
+        "unsupported-callback":()=>fail("Navigateur incompatible (B5-BROWSER).")
+      });
+    }catch(error){
+      if(error?.code)problem(error.code);
+      else fail("Initialisation impossible (B5-RENDER).");
+    }
+  };
   statusText("Chargement de Cloudflare Turnstile…");
+  document.head.appendChild(script);
   el("submit").onclick=async()=>{
     if(!proof||busy)return;
     busy=true;el("submit").disabled=true;

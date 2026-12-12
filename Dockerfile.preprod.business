@@ -1,0 +1,22 @@
+# Dedicated TEST business runtime. No production main.py, .env, provider SDKs.
+FROM python:3.11-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.preprod.txt .
+RUN pip install --no-cache-dir -r requirements.preprod.txt
+COPY preprod_bootstrap.py preprod_schema.py preprod_business.py database.py /app/
+COPY migrations/preprod/0001_core.sql /app/migrations/preprod/
+COPY migrations/sql/2026_12_11_*.sql /app/migrations/sql/
+COPY config/*.py /app/config/
+COPY models/*.py /app/models/
+COPY schemas/user_schema.py /app/schemas/
+COPY routes/__init__.py routes/auth.py routes/auth_activation.py routes/ai_quota.py routes/admin_trial_shield.py routes/admin_ia_quotas.py /app/routes/
+COPY services/__init__.py services/auth_service.py services/ai_quota_service.py services/ai_generation_access.py services/user_entitlements.py services/pending_access_service.py services/activation_policy.py services/ia_quota_admin.py /app/services/
+COPY services/trial_decision_service.py services/trial_risk_engine.py services/trial_email_service.py services/trial_shield_service.py services/trial_ip_service.py services/turnstile_service.py /app/services/
+COPY services/systemeio_access_service.py services/systemeio_billing_service.py services/systemeio_signed_event_service.py /app/services/
+COPY services/integrations/__init__.py services/integrations/systeme_subscription_service.py /app/services/integrations/
+COPY services/data/*.txt /app/services/data/
+RUN useradd --system --uid 10001 --no-create-home lgd
+USER 10001
+EXPOSE 8000
+CMD ["sh","-c","exec uvicorn preprod_business:create_app --factory --host 0.0.0.0 --port ${PORT:-8000} --no-access-log --workers 1"]

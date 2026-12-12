@@ -552,6 +552,51 @@ class SchemaInitializationPostgresTests(unittest.TestCase):
             self.assertEqual(conn.execute(text("SELECT credits FROM ia_quota WHERE user_id=:uid AND feature='global'"),{"uid":before[0]}).scalar_one(),150000)
 
 
+class BusinessApiPostgresTests(unittest.TestCase):
+    def setUp(self):
+        from fastapi.testclient import TestClient
+        from preprod_business import build_api,ORIGIN
+        self.key="ci-private-access-key"
+        self.headers={"X-LGD-Preprod-Key":self.key}
+        self.client=TestClient(build_api(self.key,lambda:None))
+        self.origin=ORIGIN
+
+    def test_gate_and_route_inventory(self):
+        self.assertEqual(self.client.get("/health").json()["mode"],"business_core")
+        self.assertEqual(self.client.get("/auth/me").status_code,401)
+        self.assertEqual(self.client.get("/auth/me",headers=self.headers).status_code,401)
+        self.assertEqual(self.client.get("/health",headers={"Origin":"https://legenerateurdigital.com"}).status_code,403)
+        for route in ("/docs","/openapi.json","/auth/pending-access","/auth/subscription/cancel",
+                      "/ai-quota/consume","/admin/ia/quotas","/webhooks/systemeio/","/coach-ia/chat"):
+            self.assertEqual(self.client.get(route,headers=self.headers).status_code,404)
+            self.assertEqual(self.client.post(route,headers=self.headers,json={}).status_code,404)
+
+    def test_real_http_activation_login_and_quota(self):
+        email="ci-business-api@example.invalid"
+        seed(email,"ci-business-api")
+        with patch.dict(os.environ,{"LGD_TRIAL_SHIELD_MODE":"observe","LGD_SIO_V2_APPLY_MODE":"off"}):
+            result=self.client.post("/auth/activate-token",headers=self.headers,json={"token":"ci-business-api"})
+            self.assertEqual(result.status_code,200)
+            result=self.client.post("/auth/consume-token",headers=self.headers,
+                json={"token":"ci-business-api","password":"ci-test-password"})
+            self.assertEqual(result.status_code,200)
+        result=self.client.post("/auth/login",headers=self.headers,json={"email":email,"password":"ci-test-password"})
+        self.assertEqual(result.status_code,200)
+        auth=dict(self.headers,Authorization="Bearer "+result.json()["access_token"])
+        self.assertEqual(self.client.get("/auth/me",headers=auth).status_code,200)
+        status=self.client.get("/ai-quota/status",headers=auth)
+        self.assertEqual(status.status_code,200)
+        self.assertEqual(status.json()["base_plan"],"azur")
+        self.assertEqual(status.json()["monthly_limit"],150000)
+        self.assertEqual(status.json()["daily_limit"],20000)
+        self.assertEqual(self.client.get("/ai-quota/global",headers=auth).status_code,200)
+        with patch.dict(os.environ,{"LGD_ADMIN_KEY":"a"*64}):
+            self.assertEqual(self.client.get("/admin/trial-shield/access",headers=dict(auth,**{"X-LGD-Admin-Key":"a"*64})).status_code,403)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE users SET is_active=FALSE WHERE email=:email"),{"email":email})
+        self.assertEqual(self.client.get("/ai-quota/status",headers=auth).status_code,401)
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

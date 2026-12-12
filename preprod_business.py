@@ -1,0 +1,196 @@
+"""Restricted preproduction API, not the production application.
+Only synthetic accounts and the already installed core schema.
+"""
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import os
+import re
+import sys
+from fastapi import FastAPI, Request, Response, Depends, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+import psycopg2
+import preprod_bootstrap as boot
+import preprod_schema as schema
+
+ORIGIN = boot.FRONT
+BACKEND = "https://lgd-trial-shield-backend-test.onrender.com"
+KEYS = ("LGD_PREPROD_ACCESS_KEY","LGD_PREPROD_JWT_SECRET",
+        "LGD_PREPROD_ADMIN_KEY","LGD_PREPROD_HMAC_SECRET")
+ALLOWED = {
+    ("POST","/auth/register"), ("POST","/auth/login"), ("POST","/auth/logout"),
+    ("GET","/auth/me"), ("GET","/auth/subscription"),
+    ("GET","/auth/activate-token"), ("POST","/auth/activate-token"),
+    ("POST","/auth/consume-token"), ("GET","/ai-quota/status"),
+    ("GET","/admin/trial-shield/access"), ("GET","/admin/trial-shield/checks"),
+    ("POST","/admin/trial-shield/checks/{check_id}/review"),
+}
+BLOCK_EXTRA = ("SMTP_", "MAIL_", "STRIPE_", "PAYPAL_", "OAUTH_", "CLOUDFLARE_",
+               "GOOGLE_", "AZURE_", "SENTRY_", "DATABASE_", "PG")
+ALLOWED_EXTRA = {"DATABASE_URL"}
+
+
+@dataclass(frozen=True)
+class Runtime:
+    db: boot.Config
+    keys: tuple[str,...] = field(repr=False)
+
+
+def load_runtime(env=None):
+    e=os.environ if env is None else env
+    db=boot.load_config(e)
+    if e.get("LGD_PREPROD_RUNTIME")!="business-v1" or e.get("LGD_PREPROD_SCHEMA_INIT")!="off":
+        raise boot.PreprodRejected("Explicit runtime and schema lock required.")
+    if any(v and k not in ALLOWED_EXTRA and k.startswith(BLOCK_EXTRA) for k,v in e.items()):
+        raise boot.PreprodRejected("Unexpected external or database environment settings.")
+    if any(e.get(k) for k in ("ALGORITHM","JWT_ALGORITHM","JWT_EXPIRE_MINUTES","ACCESS_TOKEN_EXPIRE_MINUTES","BACKEND_URL","FRONTEND_URL","CORS_ORIGINS","ADMIN_EMAILS")):
+        raise boot.PreprodRejected("Runtime configuration must be isolated.")
+    keys=tuple(e.get(k,"") for k in KEYS)
+    if len(set(keys))!=4 or any(not re.fullmatch(r"[A-Za-z0-9_-]{48,256}",k) for k in keys):
+        raise boot.PreprodRejected("Four distinct TEST secrets required.")
+    return Runtime(db,keys)
+
+
+def verify_installed(config):
+    conn=None
+    try:
+        boot.verify_database(config)
+        conn=psycopg2.connect(host=config.host,port=5432,dbname=boot.DB,user=boot.ROLE,
+            password=config.password,sslmode="require",connect_timeout=5,
+            options="-c statement_timeout=5000 -c default_transaction_read_only=on")
+        conn.set_session(readonly=True,autocommit=True)
+        schema.verify_schema(conn,(boot.DB,boot.ROLE))
+    except Exception:
+        raise boot.PreprodRejected("Required TEST schema unavailable.") from None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def reject_python_egress(event,args):
+    # Defense in depth for Python HTTP clients; not a network firewall.
+    # libpq uses native sockets and is separately pinned to the TEST identity.
+    if event in {"socket.connect","socket.sendto","socket.getaddrinfo","socket.gethostbyname","socket.gethostbyaddr"}:
+        # Uvicorn resolves its numeric bind address; no external DNS needed.
+        if event=="socket.getaddrinfo" and args and args[0] in ("0.0.0.0","127.0.0.1","::","::1",None):
+            return
+        raise PermissionError("Preproduction outbound Python network disabled")
+
+
+def configure_runtime(runtime):
+    from sqlalchemy.engine import URL
+    _,jwt,admin,secret=runtime.keys
+    identity=hmac.new(secret.encode(),b"lgd-preprod-sio-identity-v1",hashlib.sha256).hexdigest()
+    dsn=URL.create("postgresql+psycopg2",username=boot.ROLE,password=runtime.db.password,
+        host=runtime.db.host,port=5432,database=boot.DB,
+        query={"sslmode":"require","connect_timeout":"5","options":"-c timezone=UTC -c statement_timeout=15000"})
+    os.environ.update({
+        "DATABASE_URL":dsn.render_as_string(hide_password=False),
+        "SECRET_KEY":jwt,"JWT_SECRET":jwt,"ALGORITHM":"HS256","ACCESS_TOKEN_EXPIRE_MINUTES":"60",
+        "ADMIN_API_KEY":admin,"LGD_ADMIN_KEY":admin,"BACKEND_URL":BACKEND,"FRONTEND_URL":ORIGIN,
+        "CORS_ORIGINS":ORIGIN,"OPENAI_API_KEY":"","OPENAI_TEXT_ENDPOINT":"",
+        "SUPABASE_KEY":"","SUPABASE_URL":"","SYSTEMEIO_WEBHOOK_SECRET":"",
+        "LGD_TRIAL_SHIELD_MODE":"observe","LGD_TRIAL_SHIELD_HMAC_SECRET":secret,
+        "LGD_TRIAL_SHIELD_IP_MODE":"off","LGD_TRIAL_TURNSTILE_MODE":"off",
+        "LGD_TRIAL_SMS_MODE":"off","LGD_TRIAL_SMS_ALLOW_PAID":"false",
+        "LGD_SIO_V2_MODE":"off","LGD_SIO_V2_APPLY_MODE":"internal",
+        "LGD_SIO_V2_IDENTITY_SECRET":identity,"LGD_SIO_ACTIVATION_MAIL_MODE":"off",
+    })
+
+
+def _database_guard():
+    from sqlalchemy import event
+    from database import engine
+    @event.listens_for(engine,"connect")
+    def check(conn,record):
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database(),current_user,session_user,current_setting('server_version_num')")
+                name,user,session,version=cur.fetchone()
+            conn.rollback()
+            if (name,user,session)!=(boot.DB,boot.ROLE,boot.ROLE) or not 180000<=int(version)<190000 or not conn.info.ssl_in_use:
+                raise ValueError("Wrong TEST database")
+        except Exception:
+            conn.close()
+            raise boot.PreprodRejected("Business database connection rejected.") from None
+    engine.dispose()
+
+
+def build_api(access_key, health_check):
+    # Called only by validated Render startup or disposable CI.
+    from routes import auth,auth_activation,ai_quota,admin_trial_shield
+    from services.auth_service import get_current_user as bearer_user
+    from database import get_db
+    from sqlalchemy.orm import Session
+    from services import ai_quota_service as quota
+    from services.user_entitlements import get_plan_state
+    app=FastAPI(title="LGD TEST core",docs_url=None,redoc_url=None,openapi_url=None,
+                redirect_slashes=False)
+    app.dependency_overrides[auth.get_current_user]=bearer_user
+    seen=set()
+    for router in (auth.router,auth_activation.router,ai_quota.router,admin_trial_shield.router):
+        for route in router.routes:
+            if not isinstance(route,APIRoute):
+                continue
+            pairs={(method,route.path) for method in route.methods}
+            if pairs and pairs<=ALLOWED:
+                app.router.routes.append(route)
+                seen.update(pairs)
+    if seen!=ALLOWED:
+        raise boot.PreprodRejected("Unexpected business route inventory.")
+
+    # Avoid legacy display fallback and automatic quota allocation during GET.
+    @app.get("/ai-quota/")
+    @app.get("/ai-quota/global")
+    def display_quota(db:Session=Depends(get_db),user=Depends(bearer_user)):
+        uid=int(user["id"])
+        row=quota._query_quota(db,uid,"global")
+        if row is None:
+            raise HTTPException(503,detail="Quota status unavailable")
+        state=get_plan_state(db,user_id=uid,base_plan=quota._get_plan(row))
+        return ai_quota.serialize_quota(row,plan_key_override=state["effective_plan"],feature_override="global")
+
+    @app.get("/health")
+    def health():
+        try:
+            health_check()
+        except Exception:
+            return JSONResponse(status_code=503,content={"status":"unavailable","environment":"test"})
+        return {"status":"ok","environment":"test","database":"verified","schema":schema.VERSION,
+                "mode":"business_core","business_routes":True,"external_services":"disabled"}
+
+    @app.middleware("http")
+    async def require_test_access(request:Request,call_next):
+        origin=request.headers.get("origin")
+        public=request.method=="GET" and request.url.path=="/health"
+        if origin and origin!=ORIGIN:
+            response=JSONResponse(status_code=403,content={"detail":"TEST origin refused"})
+        elif not public and not hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode()):
+            response=JSONResponse(status_code=401,content={"detail":"TEST access required"})
+        else:
+            try:
+                response=await call_next(request)
+            except Exception:
+                response=JSONResponse(status_code=503,content={"detail":"TEST service unavailable"})
+        response.headers["Cache-Control"]="private, no-store"
+        response.headers["X-Robots-Tag"]="noindex, nofollow"
+        response.headers["Referrer-Policy"]="no-referrer"
+        return response
+
+    app.add_middleware(CORSMiddleware,allow_origins=[ORIGIN],allow_credentials=False,
+        allow_methods=["GET","POST"],allow_headers=["Authorization","Content-Type","X-LGD-Preprod-Key","X-LGD-Admin-Key"])
+    return app
+
+
+def create_app():
+    runtime=load_runtime()
+    verify_installed(runtime.db)
+    configure_runtime(runtime)
+    sys.addaudithook(reject_python_egress)
+    _database_guard()
+    from services.trial_email_service import _load_lists
+    _load_lists()
+    print("LGD PREPROD BUSINESS CORE VERIFIED",flush=True)
+    return build_api(runtime.keys[0],lambda:verify_installed(runtime.db))

@@ -148,13 +148,19 @@ def build_api(access_key, health_check):
         return ai_quota._get_display_quota(db, user)
 
     @app.get("/health")
-    def health():
+    def health(request: Request):
         try:
             health_check()
         except Exception:
             return JSONResponse(status_code=503,content={"status":"unavailable","environment":"test"})
-        return {"status":"ok","environment":"test","database":"verified","schema":schema.VERSION,
+        result = {"status":"ok","environment":"test","database":"verified","schema":schema.VERSION,
                 "mode":"business_core","business_routes":True,"external_services":"disabled"}
+
+        if (os.getenv("LGD_PREPROD_B4")=="rollback-v1" and
+                hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode())):
+            from preprod_b4 import diagnostic
+            result["b4"] = diagnostic(request)
+        return result
 
     @app.middleware("http")
     async def require_test_access(request:Request,call_next):
@@ -191,7 +197,14 @@ def create_app():
         app=build_api(runtime.keys[0],lambda:verify_installed(runtime.db))
         action = os.getenv("LGD_PREPROD_B2", "off")
         b3 = os.getenv("LGD_PREPROD_B3", "off")
-        if b3 == "rollback-v1" and action == "off":
+        b4 = os.getenv("LGD_PREPROD_B4", "off")
+        if b4 == "rollback-v1" and action == b3 == "off":
+            from database import engine
+            from preprod_b4 import run_cases
+            run_cases(engine, runtime)
+        elif b4 != "off":
+            raise boot.PreprodRejected("Invalid or conflicting B4 mode")
+        elif b3 == "rollback-v1" and action == "off":
             from database import engine
             from preprod_b3 import run_cases
             run_cases(engine, runtime)

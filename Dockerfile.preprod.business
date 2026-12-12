@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.preprod.txt .
 RUN pip install --no-cache-dir -r requirements.preprod.txt
-COPY preprod_bootstrap.py preprod_schema.py preprod_business.py preprod_b2.py preprod_b3.py database.py /app/
+COPY preprod_bootstrap.py preprod_schema.py preprod_business.py preprod_b2.py preprod_b3.py preprod_b4.py database.py /app/
 COPY migrations/preprod/0001_core.sql /app/migrations/preprod/
 COPY migrations/sql/2026_12_11_*.sql /app/migrations/sql/
 COPY config/*.py /app/config/
@@ -19,4 +19,4 @@ COPY services/data/*.txt /app/services/data/
 RUN useradd --system --uid 10001 --no-create-home lgd
 USER 10001
 EXPOSE 8000
-CMD ["sh","-c","exec uvicorn preprod_business:create_app --factory --host 0.0.0.0 --port ${PORT:-8000} --no-access-log --workers 1"]
+CMD ["sh","-c","exec uvicorn preprod_business:create_app --factory --host 0.0.0.0 --port ${PORT:-8000} --no-proxy-headers --no-access-log --workers 1"]

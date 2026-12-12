@@ -574,6 +574,16 @@ class BusinessApiPostgresTests(unittest.TestCase):
             self.assertEqual(self.client.get(route,headers=self.headers).status_code,404)
             self.assertEqual(self.client.post(route,headers=self.headers,json={}).status_code,404)
 
+    def test_b4_diagnostic_private_and_opt_in(self):
+        with patch.dict(os.environ, {"LGD_PREPROD_B4":"off"}):
+            self.assertNotIn("b4",self.client.get("/health",headers=self.headers).json())
+        with patch.dict(os.environ, {"LGD_PREPROD_B4":"rollback-v1"}):
+            self.assertNotIn("b4",self.client.get("/health").json())
+            self.assertNotIn("b4",self.client.get("/health",headers={"X-LGD-Preprod-Key":"bad"}).json())
+            reply=self.client.get("/health",headers=self.headers)
+            self.assertEqual(reply.json()["b4"]["trust"],"unverified")
+            self.assertIn("no-store",reply.headers["Cache-Control"])
+
     def test_real_http_activation_login_and_quota(self):
         email="ci-business-api@example.invalid"
         seed(email,"ci-business-api")
@@ -669,6 +679,31 @@ class B3RollbackTests(unittest.TestCase):
                 self.assertIs(turnstile.requests,provider)
                 self.assertEqual(os.environ["LGD_TRIAL_SHIELD_MODE"],"observe")
                 self.assertFalse(turnstile.required_for_trial())
+
+
+class B4RollbackTests(unittest.TestCase):
+    def test_shared_network_rollback_and_replay(self):
+        import secrets
+        import preprod_b4 as suite
+        env = {"LGD_PREPROD_RUNTIME":"business-v1","LGD_TRIAL_SHIELD_MODE":"observe",
+               "LGD_TRIAL_TURNSTILE_MODE":"off","LGD_TRIAL_SHIELD_IP_MODE":"off",
+               "LGD_TRIAL_SHIELD_HMAC_SECRET":secrets.token_hex(32)}
+        def counts():
+            with engine.connect() as conn:
+                return tuple(conn.exec_driver_sql("SELECT count(*) FROM public."+name).scalar_one()
+                             for name in sorted(TABLES))
+        with patch.dict(os.environ,env):
+            initial = counts()
+            before = (suite.decisions.assess,suite.turnstile.requests,dict(os.environ))
+            with patch.object(suite,"_network",side_effect=RuntimeError("controlled")) as fail, patch("builtins.print"):
+                with self.assertRaises(suite.CaseFailure):
+                    suite.run_cases(engine,None)
+                fail.assert_called_once()
+            for index in range(3):
+                if index:
+                    suite.run_cases(engine,None)
+                self.assertEqual(initial,counts())
+                self.assertEqual(before,(suite.decisions.assess,suite.turnstile.requests,dict(os.environ)))
 
 
 if __name__ == "__main__":

@@ -150,10 +150,10 @@ def _guard(engine, runtime, *, campaign="B2"):
             and all(env.get(k,"off")=="off" for k in (
                 "LGD_TRIAL_TURNSTILE_MODE","LGD_TRIAL_IP_MODE","LGD_TRIAL_SMS_MODE",
                 "LGD_SIO_V2_MODE","LGD_SIO_ACTIVATION_MAIL_MODE")), "isolation")
-    require(campaign in ("B2","B3") and env.get("LGD_TRIAL_SHIELD_IP_MODE","off")=="off",
+    require(campaign in ("B2","B3","B4") and env.get("LGD_TRIAL_SHIELD_IP_MODE","off")=="off",
             "campaign")
-    other = "B2" if campaign=="B3" else "B3"
-    require(env.get("LGD_PREPROD_"+other,"off")=="off","campaign conflict")
+    require(all(env.get("LGD_PREPROD_"+other,"off")=="off"
+                for other in ("B2","B3","B4") if other != campaign),"campaign conflict")
     url = engine.url
     if runtime is None:
         require(env.get("APP_ENV")=="test" and env.get("LGD_PREPROD_ISOLATED")=="1"

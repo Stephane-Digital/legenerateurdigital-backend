@@ -22,6 +22,6 @@ def trusted_client_ip(request) -> str | None:
         return None
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
         addr = addr.ipv4_mapped
-    if not addr.is_global or addr.is_multicast or addr.is_reserved:
+    if not addr.is_global or addr.is_multicast or addr.is_reserved or getattr(addr, "is_site_local", False):
         return None
     return addr.compressed

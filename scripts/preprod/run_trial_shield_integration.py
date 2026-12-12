@@ -836,6 +836,48 @@ class B6Tests(unittest.TestCase):
             self.assertEqual(counts(),initial)
 
 
+class B714CandidateJournalTests(unittest.TestCase):
+    def test_atomic_candidate_replay_and_conflicts(self):
+        from dataclasses import replace
+        from scripts.preprod.stripe_reconciliation_candidate import Candidate
+        from scripts.preprod import stripe_candidate_journal as journal
+        first=Candidate("sio_fixture",1,2,3,3309684,"acct_fixture","ch_first","pi_first",
+                        "in_first","inpay_first","sub_fixture","si_fixture","price_fixture",
+                        1797076800,1799755200,6700,0,6700)
+        with engine.begin() as conn:
+            journal.create_journal(conn)
+            before=tuple(conn.exec_driver_sql("SELECT count(*) FROM public."+name).scalar_one()
+                         for name in sorted(TABLES))
+        try:
+            def write(c):
+                with engine.begin() as conn:
+                    return journal.stage(conn,c)
+            barrier=Barrier(2)
+            def concurrent():
+                barrier.wait(timeout=10)
+                return write(first)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a=pool.submit(concurrent)
+                b=pool.submit(concurrent)
+                self.assertEqual(sorted([a.result(timeout=20),b.result(timeout=20)]),["duplicate","staged"])
+            self.assertEqual(write(replace(first,sio_payment=9)), "review")
+            later=replace(first,sio_payment=2,charge="ch_next",intent="pi_next",
+                          invoice="in_next",invoice_payment="inpay_next",start=first.end,end=1802433600)
+            self.assertEqual(write(replace(later,start=first.start,end=first.end)), "review")
+            self.assertEqual(write(replace(later,start=first.end-1)), "review")
+            self.assertEqual(write(replace(later,charge=first.charge)), "review")
+            self.assertEqual(write(replace(later,subscription="sub_other")), "review")
+            self.assertEqual(write(later), "staged")
+            self.assertEqual(write(later), "duplicate")
+            with engine.begin() as conn:
+                self.assertEqual(conn.execute(text("SELECT count(*) FROM lgd_bis4_ci.candidates")).scalar_one(),2)
+                self.assertEqual(before,tuple(conn.exec_driver_sql("SELECT count(*) FROM public."+name).scalar_one()
+                                            for name in sorted(TABLES)))
+        finally:
+            with engine.begin() as conn:
+                journal.drop_journal(conn)
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

@@ -258,6 +258,25 @@ class BillingPostgresTests(unittest.TestCase):
             """),{"uid":uid,"feature":self.daily_feature}).all()
             return {r[0]:(r[1],r[2]) for r in rows}
 
+    def test_b71_cycle_renewal_and_replay(self):
+        from scripts.preprod.commercial_cycle import run_verified_cycle
+        uid=self.account("pro",past_binding=True)
+        self.capture("sale")
+        eid=self.capture("payment")
+        job=dict(kind="payment",event_id=eid,email=self.email.lower(),
+                 period_start=self.start,period_end=self.end,reconciliation_ref="ci-verified-period")
+        self.assertEqual(run_verified_cycle(SessionLocal,[job])["jobs"],["renewal"])
+        self.assertEqual(self.usage(uid),{"global":(0,6000000),self.daily_feature:(321,250000)})
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE ia_quota SET tokens_used=444 WHERE user_id=:uid AND feature='global'"),{"uid":uid})
+        self.assertEqual(run_verified_cycle(SessionLocal,[job])["jobs"],["duplicate"])
+        self.assertEqual(self.usage(uid)["global"],(444,6000000))
+        cancel=dict(kind="cancel",event_id=self.capture("cancel"),email=self.email.lower(),
+                    effective_at=self.end,reconciliation_ref="ci-verified-cancel")
+        # A future cancellation cannot take the paid period away early.
+        self.assertEqual(run_verified_cycle(SessionLocal,[cancel])["jobs"],["review"])
+        self.assertEqual(self.usage(uid)["global"],(444,6000000))
+
     def test_initial_and_duplicate_preserve_daily(self):
         uid=self.account()
         self.capture("sale")
@@ -410,6 +429,36 @@ class AccessLifecyclePostgresTests(unittest.TestCase):
         with engine.connect() as conn:
             return dict(conn.execute(text("SELECT * FROM activation_tokens WHERE email=:email"),
                  {"email":self.email}).mappings().one())
+
+    def test_b71_cycle_trial_and_mocked_mail(self):
+        from scripts.preprod.commercial_cycle import run_verified_cycle
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE public.lgd_activation_outbox SET status='obsolete',finished_at=clock_timestamp()
+                WHERE status='queued'
+            """))
+        job=dict(kind="trial",event_id=self.capture("trial"),email=self.email,
+                 verified_optin_at=self.start,reconciliation_ref="ci-verified-optin")
+        incomplete={k:v for k,v in job.items() if k!="verified_optin_at"}
+        with patch.dict(os.environ,{"LGD_SIO_ACTIVATION_MAIL_MODE":"send",
+              "LGD_SIO_ACTIVATION_FRONTEND_ORIGIN":"https://ci.example.invalid",
+              "RESEND_API_KEY":"ci-fake"}), patch.object(self.outbox,"send_activation_email_safely",return_value={"sent":True}) as send:
+            result=run_verified_cycle(SessionLocal,[incomplete,job,job],
+                                      dispatch=self.outbox.dispatch_one,mail_limit=2)
+            self.assertEqual(result,{"jobs":["review","queued","already_requested"],"mail":["sent","empty"]})
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["to_email"],self.email)
+        self.assertFalse(self.token()["used"])
+        with engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM users WHERE email=:email"),{"email":self.email}).scalar_one(),0)
+
+    def test_b71_cycle_missing_sale_then_retry(self):
+        from scripts.preprod.commercial_cycle import run_verified_cycle
+        job=dict(kind="payment",event_id=self.capture("payment"),email=self.email,
+                 period_start=self.start,period_end=self.end,reconciliation_ref="ci-verified-period")
+        self.assertEqual(run_verified_cycle(SessionLocal,[job])["jobs"],["review"])
+        self.capture("sale")
+        self.assertEqual(run_verified_cycle(SessionLocal,[job,job])["jobs"],["queued","duplicate"])
 
     def test_paid_new_account_atomic_and_duplicate(self):
         self.capture("sale")

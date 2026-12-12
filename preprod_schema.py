@@ -74,7 +74,8 @@ def _check(cur, entries):
         raise SchemaRejected("Unexpected relation type.")
     cur.execute("SELECT path,sha256,version FROM public.lgd_preprod_schema_manifest ORDER BY path")
     expected=sorted((name,digest,VERSION) for name,digest,_ in entries)
-    if cur.fetchall()!=expected:
+    # PostgreSQL locale sorting can differ from Python for punctuation.
+    if sorted(cur.fetchall())!=expected:
         raise SchemaRejected("Schema manifest mismatch.")
     cur.execute("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='public'")
     actual={}

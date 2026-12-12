@@ -190,7 +190,14 @@ def create_app():
         _load_lists()
         app=build_api(runtime.keys[0],lambda:verify_installed(runtime.db))
         action = os.getenv("LGD_PREPROD_B2", "off")
-        if action == "rollback-v1":
+        b3 = os.getenv("LGD_PREPROD_B3", "off")
+        if b3 == "rollback-v1" and action == "off":
+            from database import engine
+            from preprod_b3 import run_cases
+            run_cases(engine, runtime)
+        elif b3 != "off":
+            raise boot.PreprodRejected("Invalid or conflicting B3 mode")
+        elif action == "rollback-v1":
             from database import engine
             from preprod_b2 import run_cases
             run_cases(engine, runtime)

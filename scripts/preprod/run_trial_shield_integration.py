@@ -636,6 +636,41 @@ class B2RollbackTests(unittest.TestCase):
                 self.assertEqual(counts(),initial)
 
 
+class B3RollbackTests(unittest.TestCase):
+    def test_decisions_replay_and_restoration(self):
+        import secrets
+        import preprod_b3 as suite
+        from services import turnstile_service as turnstile
+        provider = turnstile.requests
+        env = {"LGD_PREPROD_RUNTIME":"business-v1","LGD_TRIAL_SHIELD_MODE":"observe",
+               "LGD_TRIAL_TURNSTILE_MODE":"off","LGD_SIO_V2_APPLY_MODE":"internal",
+               "LGD_SIO_V2_IDENTITY_SECRET":secrets.token_hex(32),
+               "LGD_TRIAL_SHIELD_HMAC_SECRET":secrets.token_hex(32)}
+        def counts():
+            with engine.connect() as conn:
+                return tuple(conn.exec_driver_sql("SELECT count(*) FROM public."+name).scalar_one()
+                             for name in sorted(TABLES))
+        original = suite._case
+        reached = []
+        def fail(db,case,*args):
+            original(db,case,*args)
+            reached.append(case)
+            raise RuntimeError("controlled failure")
+        with patch.dict(os.environ,env):
+            initial = counts()
+            with patch.object(suite,"_case",side_effect=fail), patch("builtins.print"):
+                with self.assertRaises(suite.CaseFailure):
+                    suite.run_cases(engine,None)
+            self.assertEqual(reached,["first"])
+            for index in range(3):
+                if index:
+                    suite.run_cases(engine,None)
+                self.assertEqual(counts(),initial)
+                self.assertIs(turnstile.requests,provider)
+                self.assertEqual(os.environ["LGD_TRIAL_SHIELD_MODE"],"observe")
+                self.assertFalse(turnstile.required_for_trial())
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

@@ -23,6 +23,21 @@ class B2GuardTests(unittest.TestCase):
             "LGD_PREPROD_SCHEMA_INIT":"off","LGD_PREPROD_B2":"rollback-v1"
         },clear=True))
 
+    def test_b3_opt_in_excludes_b2_and_wrong_targets(self):
+        with self.assertRaises(b2.CaseFailure):
+            b2._guard(self.engine,self.runtime,campaign="B3")
+        os.environ["LGD_PREPROD_B3"]="rollback-v1"
+        for campaign in ("B2","B3"):
+            with self.assertRaises(b2.CaseFailure):
+                b2._guard(self.engine,self.runtime,campaign=campaign)
+        os.environ["LGD_PREPROD_B2"]="off"
+        self.assertEqual(b2._guard(self.engine,self.runtime,campaign="B3"), (boot.DB,boot.ROLE))
+        for key in ("LGD_PREPROD_B3","APP_ENV","RENDER_SERVICE_NAME","RENDER_GIT_BRANCH",
+                    "LGD_TRIAL_SHIELD_IP_MODE","LGD_TRIAL_SHIELD_MODE","LGD_TRIAL_TURNSTILE_MODE"):
+            with self.subTest(key=key), patch.dict(os.environ,{key:"wrong"}):
+                with self.assertRaises(b2.CaseFailure):
+                    b2._guard(self.engine,self.runtime,campaign="B3")
+
     def test_exact_target(self):
         self.assertEqual(b2._guard(self.engine,self.runtime),(boot.DB,boot.ROLE))
         for field,value in (("database","other"),("username","other"),("port",5433),

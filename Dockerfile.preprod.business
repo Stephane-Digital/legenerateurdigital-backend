@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.preprod.txt .
 RUN pip install --no-cache-dir -r requirements.preprod.txt
-COPY preprod_bootstrap.py preprod_schema.py preprod_business.py preprod_b2.py database.py /app/
+COPY preprod_bootstrap.py preprod_schema.py preprod_business.py preprod_b2.py preprod_b3.py database.py /app/
 COPY migrations/preprod/0001_core.sql /app/migrations/preprod/
 COPY migrations/sql/2026_12_11_*.sql /app/migrations/sql/
 COPY config/*.py /app/config/

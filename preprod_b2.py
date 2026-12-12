@@ -141,7 +141,7 @@ def _exercise(db, case, email):
     return user["id"]
 
 
-def _guard(engine, runtime):
+def _guard(engine, runtime, *, campaign="B2"):
     import preprod_bootstrap as boot
     env = os.environ
     require(env.get("LGD_PREPROD_RUNTIME")=="business-v1"
@@ -150,6 +150,10 @@ def _guard(engine, runtime):
             and all(env.get(k,"off")=="off" for k in (
                 "LGD_TRIAL_TURNSTILE_MODE","LGD_TRIAL_IP_MODE","LGD_TRIAL_SMS_MODE",
                 "LGD_SIO_V2_MODE","LGD_SIO_ACTIVATION_MAIL_MODE")), "isolation")
+    require(campaign in ("B2","B3") and env.get("LGD_TRIAL_SHIELD_IP_MODE","off")=="off",
+            "campaign")
+    other = "B2" if campaign=="B3" else "B3"
+    require(env.get("LGD_PREPROD_"+other,"off")=="off","campaign conflict")
     url = engine.url
     if runtime is None:
         require(env.get("APP_ENV")=="test" and env.get("LGD_PREPROD_ISOLATED")=="1"
@@ -160,7 +164,7 @@ def _guard(engine, runtime):
                 and env.get("RENDER_GIT_BRANCH")==boot.BRANCH
                 and env.get("RENDER_GIT_REPO_SLUG","").lower()==boot.REPO
                 and env.get("LGD_PREPROD_SCHEMA_INIT")=="off"
-                and env.get("LGD_PREPROD_B2")=="rollback-v1"
+                and env.get("LGD_PREPROD_"+campaign)=="rollback-v1"
                 and url.host==runtime.db.host==env.get("LGD_PREPROD_DB_HOST")
                 and boot.HOST_PATTERN.fullmatch(url.host) and url.port==5432
                 and url.query.get("sslmode")=="require", "render")

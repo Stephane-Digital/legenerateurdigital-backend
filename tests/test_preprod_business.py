@@ -53,3 +53,9 @@ class BusinessGuardTests(unittest.TestCase):
             self.assertEqual(os.environ["LGD_TRIAL_TURNSTILE_MODE"],"off")
             self.assertIn("sslmode=require",os.environ["DATABASE_URL"])
             self.assertNotEqual(os.environ["LGD_SIO_V2_IDENTITY_SECRET"],ENV[p.KEYS[3]])
+
+    def test_startup_error_does_not_expose_sensitive_values(self):
+        with patch.dict("os.environ",ENV,clear=True),patch.object(p,"verify_installed"),patch.object(p,"configure_runtime",side_effect=RuntimeError("sensitive-placeholder")):
+            with self.assertRaises(boot.PreprodRejected) as ctx:
+                p.create_app()
+            self.assertNotIn("sensitive-placeholder",str(ctx.exception))

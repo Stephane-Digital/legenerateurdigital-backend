@@ -189,10 +189,15 @@ def build_api(access_key, health_check):
 def create_app():
     runtime=load_runtime()
     verify_installed(runtime.db)
-    configure_runtime(runtime)
-    sys.addaudithook(reject_python_egress)
-    _database_guard()
-    from services.trial_email_service import _load_lists
-    _load_lists()
+    try:
+        configure_runtime(runtime)
+        sys.addaudithook(reject_python_egress)
+        _database_guard()
+        from services.trial_email_service import _load_lists
+        _load_lists()
+        app=build_api(runtime.keys[0],lambda:verify_installed(runtime.db))
+    except Exception as exc:
+        # Settings exceptions can include input values. Never log their text.
+        raise boot.PreprodRejected("TEST business runtime refused: "+type(exc).__name__) from None
     print("LGD PREPROD BUSINESS CORE VERIFIED",flush=True)
-    return build_api(runtime.keys[0],lambda:verify_installed(runtime.db))
+    return app

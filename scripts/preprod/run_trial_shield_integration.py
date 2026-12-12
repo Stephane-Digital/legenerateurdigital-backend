@@ -35,6 +35,22 @@ def setup_schema():
     try:
         conn=raw.driver_connection
         expected=("lgd_trial_shield_ci","lgd_test")
+        from preprod_schema import manifest
+        # Force a failure after valid DDL; the whole install must disappear.
+        with patch("preprod_schema.manifest",return_value=manifest()+[
+            ("ci_injected_failure.sql","0"*64,"SELECT * FROM public.nonexistent_ci_table;")]):
+            try:
+                apply_schema(conn,expected)
+            except SchemaRejected:
+                pass
+            else:
+                raise RuntimeError("Expected rollback of injected failure")
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM pg_tables WHERE schemaname='public'")
+            if cur.fetchone()[0]!=0:
+                raise RuntimeError("Schema rollback left tables")
+        conn.rollback()
+        print("LGD CI: atomic schema rollback verified",flush=True)
         if apply_schema(conn,expected)!="installed":
             raise RuntimeError("Expected new disposable database")
         if apply_schema(conn,expected)!="verified":
@@ -496,6 +512,44 @@ class AccessLifecyclePostgresTests(unittest.TestCase):
         with patch.object(self.outbox,"send_activation_email_safely") as send:
             self.assertEqual(self.outbox.dispatch_one(SessionLocal),"off")
             send.assert_not_called()
+
+
+class SchemaInitializationPostgresTests(unittest.TestCase):
+    def test_exact_inventory_and_manifest(self):
+        raw=engine.raw_connection()
+        try:
+            verify_schema(raw.driver_connection,("lgd_trial_shield_ci","lgd_test"))
+            with raw.cursor() as cur:
+                cur.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'")
+                self.assertEqual({r[0] for r in cur.fetchall()},TABLES)
+                cur.execute("SELECT COUNT(*) FROM public.lgd_preprod_schema_manifest")
+                self.assertEqual(cur.fetchone()[0],9)
+        finally:
+            raw.rollback()
+            raw.close()
+
+    def test_wrong_database_identity_rejected(self):
+        raw=engine.raw_connection()
+        try:
+            with self.assertRaises(SchemaRejected):
+                apply_schema(raw.driver_connection,("lgd_trial_shield_test","lgd_test_user"))
+        finally:
+            raw.close()
+
+    def test_replay_preserves_account_and_quota_rows(self):
+        seed("ci-schema-replay@example.invalid","ci-schema-replay")
+        self.assertEqual(submit("ci-schema-replay").status_code,200)
+        with engine.connect() as conn:
+            before=conn.execute(text("SELECT id,email,hashed_password FROM users WHERE email='ci-schema-replay@example.invalid'")).one()
+        raw=engine.raw_connection()
+        try:
+            self.assertEqual(apply_schema(raw.driver_connection,("lgd_trial_shield_ci","lgd_test")),"verified")
+        finally:
+            raw.close()
+        with engine.connect() as conn:
+            after=conn.execute(text("SELECT id,email,hashed_password FROM users WHERE email='ci-schema-replay@example.invalid'")).one()
+            self.assertEqual(before,after)
+            self.assertEqual(conn.execute(text("SELECT credits FROM ia_quota WHERE user_id=:uid AND feature='global'"),{"uid":before[0]}).scalar_one(),150000)
 
 
 if __name__ == "__main__":

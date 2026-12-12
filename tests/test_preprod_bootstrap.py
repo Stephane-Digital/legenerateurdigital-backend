@@ -58,6 +58,32 @@ class BootstrapTests(unittest.TestCase):
         with self.assertRaises(p.PreprodRejected) as ctx:p.verify_database(p.load_config(ENV))
         self.assertNotIn("sensitive",str(ctx.exception))
 
+    def test_reject_libpq_override(self):
+        for key in ("PGHOSTADDR","PGSERVICE","PGSERVICEFILE","PGOPTIONS"):
+            with self.assertRaises(p.PreprodRejected):
+                p.load_config(dict(ENV,**{key:"unexpected"}))
+
+    def test_init_requires_exact_opt_in(self):
+        with patch.dict("os.environ",dict(ENV,LGD_PREPROD_SCHEMA_INIT="wrong"),clear=True),patch.object(p,"verify_database"),patch.object(p,"initialize_schema") as initialize:
+            with self.assertRaises(p.PreprodRejected):p.create_app()
+            initialize.assert_not_called()
+
+    def test_default_does_not_initialize(self):
+        with patch.dict("os.environ",ENV,clear=True),patch.object(p,"verify_database"),patch.object(p,"initialize_schema") as initialize:
+            p.create_app()
+            initialize.assert_not_called()
+
+    def test_explicit_init_and_read_only_health(self):
+        with patch.dict("os.environ",dict(ENV,LGD_PREPROD_SCHEMA_INIT="apply-v1"),clear=True),patch.object(p,"verify_database"),patch.object(p,"initialize_schema") as initialize,patch.object(p.psycopg2,"connect") as connect,patch.object(p.preprod_schema,"verify_schema") as verify:
+            client=TestClient(p.create_app())
+            initialize.assert_called_once()
+            result=client.get("/health")
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.json()["schema"],p.preprod_schema.VERSION)
+            connect.return_value.set_session.assert_called_once_with(readonly=True,autocommit=True)
+            verify.assert_called_once()
+            initialize.assert_called_once()
+
     def test_bad_config_before_connection(self):
         with patch.dict("os.environ",{},clear=True),patch.object(p,"verify_database") as verify:
             with self.assertRaises(p.PreprodRejected):p.create_app()

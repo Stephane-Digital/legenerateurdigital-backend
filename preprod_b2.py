@@ -153,10 +153,10 @@ def _guard(engine, runtime, *, campaign="B2"):
             and all(env.get(k,"off")=="off" for k in (
                 "LGD_TRIAL_TURNSTILE_MODE","LGD_TRIAL_IP_MODE","LGD_TRIAL_SMS_MODE",
                 "LGD_SIO_V2_MODE","LGD_SIO_ACTIVATION_MAIL_MODE")), "isolation")
-    require(campaign in ("B2","B3","B4","B5") and env.get("LGD_TRIAL_SHIELD_IP_MODE","off")=="off",
+    require(campaign in ("B2","B3","B4","B5","B6") and env.get("LGD_TRIAL_SHIELD_IP_MODE","off")=="off",
             "campaign")
     require(all(env.get("LGD_PREPROD_"+other,"off")=="off"
-                for other in ("B2","B3","B4","B5") if other != campaign),"campaign conflict")
+                for other in ("B2","B3","B4","B5","B6") if other != campaign),"campaign conflict")
     url = engine.url
     if runtime is None:
         require(env.get("APP_ENV")=="test" and env.get("LGD_PREPROD_ISOLATED")=="1"
@@ -167,7 +167,7 @@ def _guard(engine, runtime, *, campaign="B2"):
                 and env.get("RENDER_GIT_BRANCH")==boot.BRANCH
                 and env.get("RENDER_GIT_REPO_SLUG","").lower()==boot.REPO
                 and env.get("LGD_PREPROD_SCHEMA_INIT")=="off"
-                and env.get("LGD_PREPROD_"+campaign)==("live-rollback-v1" if campaign=="B5" else "rollback-v1")
+                and env.get("LGD_PREPROD_"+campaign)==("vercel-rollback-v1" if campaign=="B6" else "live-rollback-v1" if campaign=="B5" else "rollback-v1")
                 and url.host==runtime.db.host==env.get("LGD_PREPROD_DB_HOST")
                 and boot.HOST_PATTERN.fullmatch(url.host) and url.port==5432
                 and url.query.get("sslmode")=="require", "render")

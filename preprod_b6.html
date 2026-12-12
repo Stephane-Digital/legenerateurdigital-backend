@@ -1,0 +1,29 @@
+<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LGD · Accès à la recette B.6</title>
+<style nonce="__NONCE__">
+*{box-sizing:border-box}body{margin:0;min-height:100svh;display:grid;place-items:center;background:#101114;color:white;font:16px/1.5 system-ui}
+main{width:min(92vw,490px);background:#191a1d;padding:28px;border:1px solid #494134;border-radius:22px}
+p{color:#ccc}strong,a{color:#f4cd76}input,button{width:100%;margin:12px 0;border-radius:12px;padding:14px;font:inherit;border:1px solid #5a5a58;background:#101114;color:white}
+button{color:#191916;background:#f4cd76;cursor:pointer;font-weight:700}
+</style><main><strong>LGD　/　PRÉPRODUCTION　·　B.6</strong><h1>Essai sur Vercel</h1>
+<p>Une seule session de cinq minutes. Un nouveau départ annule le test précédent.</p>
+<section id="entry"><label>Clé Render LGD_PREPROD_ACCESS_KEY<input type="password" autocomplete="off" id="key"></label>
+<button id="go">Créer un code à usage unique</button></section>
+<section hidden id="transfer"><label>Code temporaire à copier sur Vercel<input readonly id="code"></label>
+<button id="copy">Copier le code</button><a rel="noreferrer" href="__FRONT__/auth/activate?b6=1">Ouvrir l’activation sur Vercel →</a></section>
+<p id="info" role="status">La clé Render reste ici. Ne partage ni clé ni code.</p></main>
+<script nonce="__NONCE__">
+const el=id=>document.getElementById(id);
+el("go").onclick=async()=>{
+  const key=el("key").value.trim();el("key").value="";el("go").disabled=true;
+  try{
+    const r=await fetch("/b6/start",{method:"POST",redirect:"error",referrerPolicy:"same-origin",headers:{"X-LGD-Preprod-Key":key}});
+    if(!r.ok)throw Error();
+    el("code").value=(await r.json()).code;el("entry").hidden=true;el("transfer").hidden=false;
+  }catch{el("info").textContent="Accès refusé ou indisponible.";el("go").disabled=false}
+};
+el("copy").onclick=async()=>{
+  try{await navigator.clipboard.writeText(el("code").value);el("info").textContent="Code copié. Ouvre l’activation sur Vercel."}
+  catch{el("code").select();el("info").textContent="Copie le code avec Ctrl+C."}
+};
+</script></html>

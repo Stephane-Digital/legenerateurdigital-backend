@@ -737,6 +737,56 @@ class B5Tests(unittest.TestCase):
                 self.assertEqual(counts(),initial)
 
 
+class B6Tests(unittest.TestCase):
+    def test_vercel_journey(self):
+        import secrets
+        import preprod_b6 as b6
+        from services import turnstile_service as ts
+        env = {"LGD_PREPROD_RUNTIME":"business-v1","LGD_TRIAL_SHIELD_MODE":"observe",
+               "LGD_TRIAL_TURNSTILE_MODE":"off","LGD_TRIAL_SHIELD_IP_MODE":"off",
+               "LGD_SIO_V2_APPLY_MODE":"internal","LGD_SIO_V2_IDENTITY_SECRET":secrets.token_hex(32),
+               "LGD_TRIAL_SHIELD_HMAC_SECRET":secrets.token_hex(32)}
+        gate=b6.Gate(lambda:b6.Journey(engine,None,"x"*23,"y"*35))
+        def counts():
+            with engine.connect() as conn:
+                return tuple(conn.exec_driver_sql("SELECT count(*) FROM public."+name).scalar_one()
+                             for name in sorted(TABLES))
+        with patch.dict(os.environ,env):
+            initial=counts()
+            for valid in (False,True,True):
+                code=gate.start()["code"]
+                key=gate.run(code,"exchange",{})["session"]
+                with self.assertRaises(HTTPException):
+                    gate.run(code,"exchange",{})
+                with self.assertRaises(HTTPException):
+                    gate.run(key,"dashboard",{})
+                pwd=secrets.token_hex(12)
+                with patch.object(b6.Widget,"validate",return_value=dict(
+                        success=True,hostname=b6.HOST if valid else "wrong.invalid",action=ts.ACTION)):
+                    if not valid:
+                        with self.assertRaises(HTTPException):
+                            gate.run(key,"activate",dict(password=pwd,proof="bad"))
+                        self.assertEqual(counts(),initial)
+                        continue
+                    self.assertTrue(gate.run(key,"activate",dict(password=pwd,proof=secrets.token_hex(32)))["activated"])
+                self.assertIsNone(ts._test_widget.get())
+                with self.assertRaises(HTTPException):
+                    gate.run(key,"login",dict(password="bad"))
+                self.assertTrue(gate.run(key,"login",dict(password=pwd))["authenticated"])
+                self.assertEqual(gate.run(key,"dashboard",{})["monthly_remaining"],150000)
+                self.assertEqual(gate.run(key,"dashboard",{})["daily_remaining"],20000)
+                final=gate.run(key,"expire",{})
+                self.assertTrue(final["preserved"] and final["denied"] and final["rollback"])
+                self.assertEqual(final["available"],0)
+                with self.assertRaises(HTTPException):
+                    gate.run(key,"expire",{})
+                self.assertEqual(counts(),initial)
+            gate.run(gate.start()["code"],"exchange",{})
+            gate.timeout(gate.current)
+            self.assertIsNone(gate.current)
+            self.assertEqual(counts(),initial)
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

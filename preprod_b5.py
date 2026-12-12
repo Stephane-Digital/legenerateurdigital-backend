@@ -99,8 +99,9 @@ class Widget:
         return result
 
 
-def configuration(runtime):
-    if (os.getenv("LGD_PREPROD_B5")!=MODE or os.getenv("APP_ENV")!="preproduction"
+def configuration(runtime, *, b6=False):
+    expected = ("off","vercel-rollback-v1") if b6 else (MODE,"off")
+    if ((os.getenv("LGD_PREPROD_B5","off"),os.getenv("LGD_PREPROD_B6","off"))!=expected or os.getenv("APP_ENV")!="preproduction"
             or os.getenv("RENDER_EXTERNAL_HOSTNAME")!=HOST
             or any(os.getenv("LGD_PREPROD_"+key,"off")!="off" for key in ("B2","B3","B4"))):
         raise ValueError("B5 isolation")

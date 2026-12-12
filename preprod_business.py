@@ -76,7 +76,7 @@ def reject_python_egress(event,args):
         # Uvicorn resolves its numeric bind address; no external DNS needed.
         if event=="socket.getaddrinfo" and args and args[0] in ("0.0.0.0","127.0.0.1","::","::1",None):
             return
-        if os.getenv("LGD_PREPROD_B5")=="live-rollback-v1":
+        if os.getenv("LGD_PREPROD_B5")=="live-rollback-v1" or os.getenv("LGD_PREPROD_B6")=="vercel-rollback-v1":
             from preprod_b5 import permits
             if permits(event,args):
                 return
@@ -163,6 +163,8 @@ def build_api(access_key, health_check):
         if os.getenv("LGD_PREPROD_B5")=="live-rollback-v1":
             result["external_services"]="turnstile_test_only"
             result["b5"]="ready"
+        if os.getenv("LGD_PREPROD_B6")=="vercel-rollback-v1":
+            result.update(external_services="turnstile_test_only",b6="ready")
         if (os.getenv("LGD_PREPROD_B4")=="rollback-v1" and
                 hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode())):
             from preprod_b4 import diagnostic
@@ -175,13 +177,19 @@ def build_api(access_key, health_check):
         public=request.method=="GET" and request.url.path=="/health"
         b5 = (os.getenv("LGD_PREPROD_B5")=="live-rollback-v1"
               and request.url.path in ("/b5","/b5/start","/b5/widget","/b5/verify"))
-        if b5 and (request.headers.get("host")!=BACKEND.split("//")[1]
+        b6 = (os.getenv("LGD_PREPROD_B6")=="vercel-rollback-v1"
+              and request.url.path in ("/b6","/b6/start","/b6/step"))
+        expected = ORIGIN if request.url.path=="/b6/step" else BACKEND
+        if b6 and (request.headers.get("host")!=BACKEND.split("//")[1] or request.url.query
+                   or (request.method!="GET" and origin!=expected) or (origin and origin!=expected)):
+            response=JSONResponse(status_code=403,content={"detail":"TEST request refused"})
+        elif b5 and (request.headers.get("host")!=BACKEND.split("//")[1]
                    or (request.method!="GET" and origin!=BACKEND)
                    or (origin and origin!=BACKEND) or request.url.query):
             response=JSONResponse(status_code=403,content={"detail":"TEST request refused"})
-        elif not b5 and origin and origin!=ORIGIN:
+        elif not b5 and not b6 and origin and origin!=ORIGIN:
             response=JSONResponse(status_code=403,content={"detail":"TEST origin refused"})
-        elif not b5 and not public and not hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode()):
+        elif not b5 and not b6 and not public and not hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode()):
             response=JSONResponse(status_code=401,content={"detail":"TEST access required"})
         else:
             try:
@@ -212,7 +220,15 @@ def create_app():
         b3 = os.getenv("LGD_PREPROD_B3", "off")
         b4 = os.getenv("LGD_PREPROD_B4", "off")
         b5 = os.getenv("LGD_PREPROD_B5", "off")
-        if b5 == "live-rollback-v1" and action == b3 == b4 == "off":
+        b6 = os.getenv("LGD_PREPROD_B6","off")
+        if b6=="vercel-rollback-v1" and action==b3==b4==b5=="off":
+            from database import engine
+            from preprod_b6 import install
+            install(app,engine,runtime)
+            print("LGD B6 READY | VERCEL PENDING",flush=True)
+        elif b6!="off":
+            raise boot.PreprodRejected("Invalid or conflicting B6 mode")
+        elif b5 == "live-rollback-v1" and action == b3 == b4 == "off":
             from database import engine
             from preprod_b5 import install
             install(app,engine,runtime)

@@ -2,6 +2,16 @@
 # 🚀 MAIN BACKEND LGD 2025 — VERSION STABLE + EMAIL CAMPAIGNS IA
 # ============================================================
 
+# A.9.4.3: refuse the business application on the isolated Render service
+# until its full startup/migration gate has been validated.
+import os
+
+if (os.getenv("APP_ENV", "").strip().lower() == "preproduction"
+        or os.getenv("LGD_PREPROD_BOOTSTRAP") == "1"
+        or os.getenv("RENDER_SERVICE_NAME") == "lgd-trial-shield-backend-test"
+        or os.getenv("RENDER_GIT_BRANCH") == "test/ter-4-2-a-trial-expiration"):
+    raise RuntimeError("Preproduction requires Dockerfile.preprod; business startup disabled.")
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response

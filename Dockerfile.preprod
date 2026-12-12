@@ -1,9 +1,11 @@
-# A.9.4.3: deliberately minimal runtime, no LGD business code or .env files.
+# A.9.4.4: isolated bootstrap plus fixed SQL manifest, no business runtime.
 FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN pip install --no-cache-dir fastapi==0.115.0 uvicorn==0.30.6 psycopg2-binary==2.9.9
-COPY preprod_bootstrap.py /app/preprod_bootstrap.py
+COPY preprod_bootstrap.py preprod_schema.py /app/
+COPY migrations/preprod/0001_core.sql /app/migrations/preprod/0001_core.sql
+COPY migrations/sql/2026_12_11_*.sql /app/migrations/sql/
 RUN useradd --system --uid 10001 --no-create-home lgd
 USER 10001
 EXPOSE 8000

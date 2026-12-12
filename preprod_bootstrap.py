@@ -8,6 +8,7 @@ import psycopg2
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import preprod_schema
 
 SERVICE = "lgd-trial-shield-backend-test"
 BRANCH = "test/ter-4-2-a-trial-expiration"
@@ -45,6 +46,8 @@ def load_config(env=None):
         raise PreprodRejected("Bootstrap repository rejected.")
     if any(v and k.startswith(BLOCKED_PREFIXES) for k,v in e.items()):
         raise PreprodRejected("External or business credentials are not allowed in bootstrap.")
+    if any(e.get(k) for k in ("PGHOSTADDR","PGSERVICE","PGSERVICEFILE","PGOPTIONS")):
+        raise PreprodRejected("Unexpected PostgreSQL environment override.")
     host = e.get("LGD_PREPROD_DB_HOST","")
     if not HOST_PATTERN.fullmatch(host):
         raise PreprodRejected("Expected internal Render PostgreSQL hostname.")
@@ -89,9 +92,30 @@ def verify_database(config):
             conn.close()
 
 
+def initialize_schema(config):
+    conn=None
+    try:
+        conn=psycopg2.connect(host=config.host,port=5432,dbname=DB,user=ROLE,
+            password=config.password,sslmode="require",connect_timeout=5,
+            application_name="lgd-preprod-schema",options="-c statement_timeout=60000")
+        conn.set_session(readonly=False,autocommit=False)
+        result=preprod_schema.apply_schema(conn,(DB,ROLE))
+        print("LGD PREPROD SCHEMA "+result.upper(),flush=True)
+    except Exception:
+        raise PreprodRejected("TEST schema initialization refused or failed.") from None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def create_app():
     config=load_config()
     verify_database(config)
+    init=os.getenv("LGD_PREPROD_SCHEMA_INIT","off")
+    if init not in {"off","apply-v1"}:
+        raise PreprodRejected("Unknown schema initialization mode.")
+    if init=="apply-v1":
+        initialize_schema(config)
     app=FastAPI(title="LGD preproduction bootstrap",docs_url=None,redoc_url=None,openapi_url=None)
     app.add_middleware(CORSMiddleware,allow_origins=[FRONT],allow_credentials=False,
                        allow_methods=["GET"],allow_headers=[])
@@ -102,6 +126,23 @@ def create_app():
         except PreprodRejected:
             return JSONResponse(status_code=503,content={"status":"unavailable","environment":"test"},
                                 headers={"Cache-Control":"no-store"})
+        if init=="apply-v1":
+            conn=None
+            try:
+                conn=psycopg2.connect(host=config.host,port=5432,dbname=DB,user=ROLE,
+                    password=config.password,sslmode="require",connect_timeout=5,
+                    options="-c statement_timeout=5000 -c default_transaction_read_only=on")
+                conn.set_session(readonly=True,autocommit=True)
+                preprod_schema.verify_schema(conn,(DB,ROLE))
+            except Exception:
+                return JSONResponse(status_code=503,content={"status":"unavailable","environment":"test"},
+                                    headers={"Cache-Control":"no-store"})
+            finally:
+                if conn is not None:
+                    conn.close()
+            return JSONResponse(content={"status":"ok","environment":"test","database":"verified",
+                "mode":"schema_bootstrap","schema":preprod_schema.VERSION,
+                "business_routes":False},headers={"Cache-Control":"no-store"})
         return JSONResponse(content={"status":"ok","environment":"test","database":"verified",
                                      "mode":"read_only_bootstrap","business_routes":False},
                             headers={"Cache-Control":"no-store"})

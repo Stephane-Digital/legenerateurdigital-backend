@@ -27,63 +27,21 @@ from services.user_entitlements import ensure_table
 from services.trial_decision_service import evaluate_trial_activation
 from services.ai_generation_access import generation_access
 
-MIGRATIONS = [
-    "2026_12_11_trial_shield.sql",
-    "2026_12_11_trial_shield_a4.sql",
-    "2026_12_11_trial_shield_a6.sql",
-    "2026_12_11_trial_shield_a7.sql",
-    "2026_12_11_trial_shield_a8.sql",
-    "2026_12_11_systemeio_signed_events_a9_3.sql",
-    "2026_12_11_systemeio_billing_a9_3_bis.sql",
-    "2026_12_11_systemeio_access_a9_3_ter.sql",
-]
+from preprod_schema import apply_schema, TABLES, SchemaRejected, verify_schema
 
 
 def setup_schema():
-    # Refuse nonempty database instead of dropping or replacing any table.
-    with engine.connect() as conn:
-        actual = conn.execute(text("SELECT current_database(), current_user")).one()
-        if tuple(actual) != ("lgd_trial_shield_ci", "lgd_test"):
-            raise RuntimeError("Unexpected database identity")
-        if conn.execute(text("SELECT COUNT(*) FROM pg_tables WHERE schemaname='public'")).scalar_one():
-            raise RuntimeError("Expected empty disposable database")
-    for filename in MIGRATIONS:
-        # Files contain their own BEGIN/COMMIT and are intentionally not auto-run in application.
-        raw = engine.raw_connection()
-        try:
-            with raw.cursor() as cur:
-                cur.execute((ROOT / "migrations" / "sql" / filename).read_text(encoding="utf-8"))
-            raw.commit()
-        finally:
-            raw.close()
-    with engine.begin() as conn:
-        conn.execute(text("""
-            CREATE TABLE users (
-                id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, full_name TEXT,
-                hashed_password TEXT, is_admin BOOLEAN DEFAULT FALSE, is_active BOOLEAN DEFAULT TRUE,
-                created_at TIMESTAMP DEFAULT NOW(), updated_at TIMESTAMP
-            );
-            CREATE TABLE ia_quota (
-                id SERIAL PRIMARY KEY, user_id INTEGER REFERENCES users(id),
-                feature TEXT NOT NULL, plan TEXT, tokens_used INTEGER NOT NULL DEFAULT 0,
-                credits INTEGER NOT NULL DEFAULT 0, reset_at TIMESTAMPTZ,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE(user_id,feature)
-            );
-            CREATE TABLE pending_access (
-                id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, full_name TEXT,
-                status TEXT NOT NULL, access_type TEXT NOT NULL, plan TEXT,
-                starts_at TIMESTAMP, ends_at TIMESTAMP, updated_at TIMESTAMP DEFAULT NOW()
-            );
-            CREATE TABLE activation_tokens (
-                id SERIAL PRIMARY KEY, email TEXT NOT NULL, token TEXT UNIQUE NOT NULL,
-                access_type TEXT NOT NULL, plan TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
-                used BOOLEAN DEFAULT FALSE, used_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT NOW()
-            );
-        """))
-    with SessionLocal() as db:
-        ensure_table(db)
-        db.commit()
+    raw=engine.raw_connection()
+    try:
+        conn=raw.driver_connection
+        expected=("lgd_trial_shield_ci","lgd_test")
+        if apply_schema(conn,expected)!="installed":
+            raise RuntimeError("Expected new disposable database")
+        if apply_schema(conn,expected)!="verified":
+            raise RuntimeError("Schema replay must be verification-only")
+        print("LGD CI: schema installed and replay verified",flush=True)
+    finally:
+        raw.close()
 
 
 def seed(email, token, plan="trial", expired=False):

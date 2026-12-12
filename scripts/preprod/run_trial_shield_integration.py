@@ -603,6 +603,39 @@ class BusinessApiPostgresTests(unittest.TestCase):
         self.assertEqual(self.client.get("/ai-quota/status",headers=auth).status_code,401)
 
 
+class B2RollbackTests(unittest.TestCase):
+    def test_isolation_failure_and_replay(self):
+        import preprod_b2 as b2
+        import secrets
+        env = {"LGD_PREPROD_RUNTIME":"business-v1", "LGD_TRIAL_SHIELD_MODE":"observe",
+               "LGD_SIO_V2_APPLY_MODE":"internal","LGD_SIO_V2_MODE":"off",
+               "LGD_SIO_V2_IDENTITY_SECRET":secrets.token_hex(32),
+               "LGD_TRIAL_SHIELD_HMAC_SECRET":secrets.token_hex(32)}
+        def counts():
+            with engine.connect() as conn:
+                return tuple(conn.exec_driver_sql("SELECT count(*) FROM public."+name).scalar_one()
+                             for name in sorted(TABLES))
+        original = b2._exercise
+        reached = []
+        def fail_after_activation(db, case, email):
+            uid = original(db,case,email)
+            if case=="A":
+                reached.append(case)
+                raise RuntimeError("forced after activation commit")
+            return uid
+        with patch.dict(os.environ,env):
+            initial = counts()
+            with patch.object(b2,"_exercise",side_effect=fail_after_activation) as exercise, patch("builtins.print"):
+                with self.assertRaises(b2.CaseFailure):
+                    b2.run_cases(engine,None)
+                self.assertEqual(exercise.call_count,1)
+                self.assertEqual(reached, ["A"])
+            self.assertEqual(counts(),initial)
+            for _ in range(2):
+                b2.run_cases(engine,None)
+                self.assertEqual(counts(),initial)
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

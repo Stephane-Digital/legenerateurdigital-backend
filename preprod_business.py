@@ -189,6 +189,13 @@ def create_app():
         from services.trial_email_service import _load_lists
         _load_lists()
         app=build_api(runtime.keys[0],lambda:verify_installed(runtime.db))
+        action = os.getenv("LGD_PREPROD_B2", "off")
+        if action == "rollback-v1":
+            from database import engine
+            from preprod_b2 import run_cases
+            run_cases(engine, runtime)
+        elif action != "off":
+            raise boot.PreprodRejected("Invalid B2 mode")
     except Exception as exc:
         # Settings exceptions can include input values. Never log their text.
         raise boot.PreprodRejected("TEST business runtime refused: "+type(exc).__name__) from None

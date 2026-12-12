@@ -44,7 +44,7 @@ def check_result(case, result):
         require(result["limiting_scope"] == ("daily" if case == "H" else "monthly"), "scope")
 
 
-def _trial(db, case, email, password, now):
+def _trial(db, case, email, password, now, turnstile_token=None):
     from fastapi import HTTPException, Response
     from routes import auth_activation as activation
     from services.trial_decision_service import evaluate_trial_activation
@@ -71,8 +71,11 @@ def _trial(db, case, email, password, now):
     token = secrets.token_hex(32)
     token_id = issue(token, False)
     proof = activation.ActivationTokenPayload(token=token)
-    require(activation.activate_token(proof, Response(), db)["valid"], "token")
-    payload = activation.ConsumeTokenPayload(token=token,email=email,password=password)
+    metadata = activation.activate_token(proof, Response(), db)
+    require(metadata["valid"], "token")
+    if turnstile_token:
+        require(metadata["turnstile"]["required"] and metadata["turnstile"]["action"]=="lgd_trial_activation", "widget")
+    payload = activation.ConsumeTokenPayload(token=token,email=email,password=password,turnstile_token=turnstile_token)
     require(activation.consume_token(payload, db=db).status_code == 200, "activation")
     try:
         activation.activate_token(proof, Response(), db)
@@ -116,7 +119,7 @@ def _existing(db, case, email, password, now):
               today=today,cap=cap))
 
 
-def _exercise(db, case, email):
+def _exercise(db, case, email, *, turnstile_token=None):
     from fastapi import Response
     from fastapi.security import HTTPAuthorizationCredentials
     from routes import ai_quota
@@ -125,7 +128,7 @@ def _exercise(db, case, email):
     password = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(seconds=2)
     if case in ("A","C"):
-        _trial(db,case,email,password,now)
+        _trial(db,case,email,password,now,turnstile_token)
     else:
         _existing(db,case,email,password,now)
     jwt = login_user(db,email,password)["access_token"]
@@ -150,10 +153,10 @@ def _guard(engine, runtime, *, campaign="B2"):
             and all(env.get(k,"off")=="off" for k in (
                 "LGD_TRIAL_TURNSTILE_MODE","LGD_TRIAL_IP_MODE","LGD_TRIAL_SMS_MODE",
                 "LGD_SIO_V2_MODE","LGD_SIO_ACTIVATION_MAIL_MODE")), "isolation")
-    require(campaign in ("B2","B3","B4") and env.get("LGD_TRIAL_SHIELD_IP_MODE","off")=="off",
+    require(campaign in ("B2","B3","B4","B5") and env.get("LGD_TRIAL_SHIELD_IP_MODE","off")=="off",
             "campaign")
     require(all(env.get("LGD_PREPROD_"+other,"off")=="off"
-                for other in ("B2","B3","B4") if other != campaign),"campaign conflict")
+                for other in ("B2","B3","B4","B5") if other != campaign),"campaign conflict")
     url = engine.url
     if runtime is None:
         require(env.get("APP_ENV")=="test" and env.get("LGD_PREPROD_ISOLATED")=="1"
@@ -164,7 +167,7 @@ def _guard(engine, runtime, *, campaign="B2"):
                 and env.get("RENDER_GIT_BRANCH")==boot.BRANCH
                 and env.get("RENDER_GIT_REPO_SLUG","").lower()==boot.REPO
                 and env.get("LGD_PREPROD_SCHEMA_INIT")=="off"
-                and env.get("LGD_PREPROD_"+campaign)=="rollback-v1"
+                and env.get("LGD_PREPROD_"+campaign)==("live-rollback-v1" if campaign=="B5" else "rollback-v1")
                 and url.host==runtime.db.host==env.get("LGD_PREPROD_DB_HOST")
                 and boot.HOST_PATTERN.fullmatch(url.host) and url.port==5432
                 and url.query.get("sslmode")=="require", "render")

@@ -706,6 +706,37 @@ class B4RollbackTests(unittest.TestCase):
                 self.assertEqual(before,(suite.decisions.assess,suite.turnstile.requests,dict(os.environ)))
 
 
+class B5Tests(unittest.TestCase):
+    def test_synthetic_activation_rollback(self):
+        import secrets
+        import preprod_b5 as b5
+        from services import turnstile_service as ts
+        env = {"LGD_PREPROD_RUNTIME":"business-v1","LGD_TRIAL_SHIELD_MODE":"observe",
+               "LGD_TRIAL_TURNSTILE_MODE":"off","LGD_TRIAL_SHIELD_IP_MODE":"off",
+               "LGD_SIO_V2_APPLY_MODE":"internal","LGD_SIO_V2_IDENTITY_SECRET":secrets.token_hex(32),
+               "LGD_TRIAL_SHIELD_HMAC_SECRET":secrets.token_hex(32)}
+        widget = b5.Widget("x"*23,"y"*35,"synthetic")
+        def counts():
+            with engine.connect() as conn:
+                return tuple(conn.exec_driver_sql("SELECT count(*) FROM public."+name).scalar_one()
+                             for name in sorted(TABLES))
+        with patch.dict(os.environ,env):
+            initial=counts()
+            for valid in (False,True,True):
+                with patch.object(b5.Widget,"validate",return_value=dict(
+                        success=valid,hostname=b5.HOST,action=ts.ACTION)) as validate:
+                    if valid:
+                        b5.exercise(engine,None,widget,secrets.token_hex(32))
+                    else:
+                        with self.assertRaises(HTTPException) as exc:
+                            b5.exercise(engine,None,widget,secrets.token_hex(32))
+                        self.assertEqual(exc.exception.status_code,400)
+                    validate.assert_called_once()
+                self.assertIsNone(ts._test_widget.get())
+                self.assertFalse(ts.required_for_trial())
+                self.assertEqual(counts(),initial)
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

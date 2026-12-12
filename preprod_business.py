@@ -76,6 +76,10 @@ def reject_python_egress(event,args):
         # Uvicorn resolves its numeric bind address; no external DNS needed.
         if event=="socket.getaddrinfo" and args and args[0] in ("0.0.0.0","127.0.0.1","::","::1",None):
             return
+        if os.getenv("LGD_PREPROD_B5")=="live-rollback-v1":
+            from preprod_b5 import permits
+            if permits(event,args):
+                return
         raise PermissionError("Preproduction outbound Python network disabled")
 
 
@@ -156,6 +160,9 @@ def build_api(access_key, health_check):
         result = {"status":"ok","environment":"test","database":"verified","schema":schema.VERSION,
                 "mode":"business_core","business_routes":True,"external_services":"disabled"}
 
+        if os.getenv("LGD_PREPROD_B5")=="live-rollback-v1":
+            result["external_services"]="turnstile_test_only"
+            result["b5"]="ready"
         if (os.getenv("LGD_PREPROD_B4")=="rollback-v1" and
                 hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode())):
             from preprod_b4 import diagnostic
@@ -166,9 +173,15 @@ def build_api(access_key, health_check):
     async def require_test_access(request:Request,call_next):
         origin=request.headers.get("origin")
         public=request.method=="GET" and request.url.path=="/health"
-        if origin and origin!=ORIGIN:
+        b5 = (os.getenv("LGD_PREPROD_B5")=="live-rollback-v1"
+              and request.url.path in ("/b5","/b5/start","/b5/widget","/b5/verify"))
+        if b5 and (request.headers.get("host")!=BACKEND.split("//")[1]
+                   or (request.method!="GET" and origin!=BACKEND)
+                   or (origin and origin!=BACKEND) or request.url.query):
+            response=JSONResponse(status_code=403,content={"detail":"TEST request refused"})
+        elif not b5 and origin and origin!=ORIGIN:
             response=JSONResponse(status_code=403,content={"detail":"TEST origin refused"})
-        elif not public and not hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode()):
+        elif not b5 and not public and not hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode()):
             response=JSONResponse(status_code=401,content={"detail":"TEST access required"})
         else:
             try:
@@ -198,7 +211,15 @@ def create_app():
         action = os.getenv("LGD_PREPROD_B2", "off")
         b3 = os.getenv("LGD_PREPROD_B3", "off")
         b4 = os.getenv("LGD_PREPROD_B4", "off")
-        if b4 == "rollback-v1" and action == b3 == "off":
+        b5 = os.getenv("LGD_PREPROD_B5", "off")
+        if b5 == "live-rollback-v1" and action == b3 == b4 == "off":
+            from database import engine
+            from preprod_b5 import install
+            install(app,engine,runtime)
+            print("LGD B5 READY | SITEVERIFY PENDING",flush=True)
+        elif b5 != "off":
+            raise boot.PreprodRejected("Invalid or conflicting B5 mode")
+        elif b4 == "rollback-v1" and action == b3 == "off":
             from database import engine
             from preprod_b4 import run_cases
             run_cases(engine, runtime)

@@ -5,6 +5,7 @@ receipt prevents concurrent reuse even before provider replay convergence.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import hashlib
 import logging
 import os
@@ -13,12 +14,17 @@ import requests
 from fastapi import HTTPException
 from sqlalchemy import text
 
+# Bound only inside the synthetic preproduction request, never via a client field.
+_test_widget = ContextVar("lgd_test_widget", default=None)
+
 log = logging.getLogger(__name__)
 ACTION = "lgd_trial_activation"
 SITEVERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 
 
 def required_for_trial() -> bool:
+    if _test_widget.get() is not None:
+        return True
     mode = os.getenv("LGD_TRIAL_TURNSTILE_MODE", "off").strip().lower()
     if mode not in {"off", "required"}:
         raise HTTPException(503, detail="Vérification de sécurité indisponible.")
@@ -26,6 +32,9 @@ def required_for_trial() -> bool:
 
 
 def _configuration():
+    widget = _test_widget.get()
+    if widget is not None:
+        return widget.site, widget.secret, {widget.hostname}
     sitekey = os.getenv("LGD_TRIAL_TURNSTILE_SITE_KEY", "").strip()
     secret = os.getenv("LGD_TRIAL_TURNSTILE_SECRET_KEY", "").strip()
     hosts = {h.strip().lower() for h in os.getenv("LGD_TRIAL_TURNSTILE_HOSTNAMES", "").split(",") if h.strip()}
@@ -47,11 +56,15 @@ def verify_and_reserve(db, token: str | None) -> None:
     if not isinstance(token, str) or not token.strip() or len(token) > 2048:
         raise HTTPException(400, detail="Valide la vérification de sécurité avant d’activer ton essai.")
     try:
-        response = requests.post(SITEVERIFY, data={"secret": secret, "response": token},
-                                 timeout=(3, 5), allow_redirects=False)
-        if response.status_code != 200:
-            raise requests.RequestException("Siteverify status")
-        result = response.json()
+        widget = _test_widget.get()
+        if widget is not None:
+            result = widget.validate(token)
+        else:
+            response = requests.post(SITEVERIFY, data={"secret": secret, "response": token},
+                                     timeout=(3, 5), allow_redirects=False)
+            if response.status_code != 200:
+                raise requests.RequestException("Siteverify status")
+            result = response.json()
         if not isinstance(result, dict):
             raise ValueError("Invalid Siteverify response")
     except (requests.RequestException, ValueError) as exc:

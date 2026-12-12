@@ -124,8 +124,6 @@ def build_api(access_key, health_check):
     from services.auth_service import get_current_user as bearer_user
     from database import get_db
     from sqlalchemy.orm import Session
-    from services import ai_quota_service as quota
-    from services.user_entitlements import get_plan_state
     app=FastAPI(title="LGD TEST core",docs_url=None,redoc_url=None,openapi_url=None,
                 redirect_slashes=False)
     app.dependency_overrides[auth.get_current_user]=bearer_user
@@ -147,12 +145,7 @@ def build_api(access_key, health_check):
     @app.get("/ai-quota/")
     @app.get("/ai-quota/global")
     def display_quota(db:Session=Depends(get_db),user=Depends(bearer_user)):
-        uid=int(user["id"])
-        row=quota._query_quota(db,uid,"global")
-        if row is None:
-            raise HTTPException(503,detail="Quota status unavailable")
-        state=get_plan_state(db,user_id=uid,base_plan=quota._get_plan(row))
-        return ai_quota.serialize_quota(row,plan_key_override=state["effective_plan"],feature_override="global")
+        return ai_quota._get_display_quota(db, user)
 
     @app.get("/health")
     def health():

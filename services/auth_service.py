@@ -177,6 +177,20 @@ def _row_to_user_dict(row: Dict[str, Any]) -> Dict[str, Any]:
 # ============================================================
 # CORE AUTH
 # ============================================================
+def _preprod_plan(db: Session, user: Dict[str, Any]) -> Dict[str, Any]:
+    # The TEST schema deliberately has no users.plan. Never report the historical
+    # Essentiel serialization fallback as a real subscription in this runtime.
+    if os.getenv("LGD_PREPROD_RUNTIME") != "business-v1":
+        return user
+    plan = db.execute(text("""
+        SELECT base_plan FROM user_plan_state WHERE user_id=:uid
+    """), {"uid":user["id"]}).scalar_one_or_none()
+    if plan not in {"azur","essentiel","pro","ultime","canceled"}:
+        raise HTTPException(503,detail="Droits TEST indisponibles.")
+    user["plan"]=plan
+    return user
+
+
 def authenticate_user(db: Session, email: str, password: str) -> Optional[Dict[str, Any]]:
     try:
         columns = _users_columns(db)
@@ -208,7 +222,7 @@ def authenticate_user(db: Session, email: str, password: str) -> Optional[Dict[s
     if not verify_password(password, stored_hash):
         return None
 
-    return user
+    return _preprod_plan(db,user)
 
 
 def login_user(db: Session, email: str, password: str) -> Dict[str, Any]:
@@ -319,7 +333,7 @@ def _fetch_user_by_identity(db: Session, *, user_id: Any = None, email: Optional
     if not row:
         return None
 
-    return _row_to_user_dict(dict(row))
+    return _preprod_plan(db,_row_to_user_dict(dict(row)))
 
 
 def get_current_user(

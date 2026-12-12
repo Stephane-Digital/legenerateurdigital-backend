@@ -63,3 +63,15 @@ jobs:
       - name: Apply migrations and run isolated PostgreSQL integration
         if: success() || failure()
         run: python scripts/preprod/run_trial_shield_integration.py
+      - name: Build exact isolated Render business image
+        run: docker build -f Dockerfile.preprod.business -t lgd-preprod-ci .
+      - name: Verify business image imports without provider SDKs
+        run: |
+          docker run --rm \
+            -e APP_ENV=test \
+            -e DATABASE_URL=postgresql+psycopg2://lgd_test:fake@127.0.0.1/lgd_trial_shield_ci \
+            -e BACKEND_URL=http://127.0.0.1:8000 \
+            -e FRONTEND_URL=http://127.0.0.1:3000 \
+            -e JWT_SECRET=local-ci-fake-jwt-secret-not-for-production \
+            -e ADMIN_API_KEY=local-ci-fake-admin-api-key-not-for-production \
+            lgd-preprod-ci python -c "import importlib.util as u; import preprod_business as p; from services.trial_email_service import _load_lists; _load_lists(); app=p.build_api('ci-key',lambda:None); assert u.find_spec('openai') is None; assert u.find_spec('resend') is None; assert len(app.routes)==15; print('LGD CI: minimal image verified')"

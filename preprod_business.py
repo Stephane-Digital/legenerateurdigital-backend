@@ -7,7 +7,7 @@ import hmac
 import os
 import re
 import sys
-from fastapi import FastAPI, Request, Response, Depends, HTTPException
+from fastapi import FastAPI, APIRouter, Request, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -130,16 +130,18 @@ def build_api(access_key, health_check):
                 redirect_slashes=False)
     app.dependency_overrides[auth.get_current_user]=bearer_user
     seen=set()
+    selected=APIRouter()
     for router in (auth.router,auth_activation.router,ai_quota.router,admin_trial_shield.router):
         for route in router.routes:
             if not isinstance(route,APIRoute):
                 continue
             pairs={(method,route.path) for method in route.methods}
             if pairs and pairs<=ALLOWED:
-                app.router.routes.append(route)
+                selected.routes.append(route)
                 seen.update(pairs)
     if seen!=ALLOWED:
         raise boot.PreprodRejected("Unexpected business route inventory.")
+    app.include_router(selected)
 
     # Avoid legacy display fallback and automatic quota allocation during GET.
     @app.get("/ai-quota/")

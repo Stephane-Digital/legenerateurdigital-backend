@@ -560,6 +560,9 @@ class BusinessApiPostgresTests(unittest.TestCase):
         self.headers={"X-LGD-Preprod-Key":self.key}
         self.client=TestClient(build_api(self.key,lambda:None))
         self.origin=ORIGIN
+        self.env=patch.dict(os.environ,{"LGD_PREPROD_RUNTIME":"business-v1"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
 
     def test_gate_and_route_inventory(self):
         self.assertEqual(self.client.get("/health").json()["mode"],"business_core")
@@ -583,7 +586,10 @@ class BusinessApiPostgresTests(unittest.TestCase):
         result=self.client.post("/auth/login",headers=self.headers,json={"email":email,"password":"ci-test-password"})
         self.assertEqual(result.status_code,200)
         auth=dict(self.headers,Authorization="Bearer "+result.json()["access_token"])
-        self.assertEqual(self.client.get("/auth/me",headers=auth).status_code,200)
+        self.assertEqual(result.json()["user"]["plan"],"azur")
+        me=self.client.get("/auth/me",headers=auth)
+        self.assertEqual(me.status_code,200)
+        self.assertEqual(me.json()["plan"],"azur")
         status=self.client.get("/ai-quota/status",headers=auth)
         self.assertEqual(status.status_code,200)
         self.assertEqual(status.json()["base_plan"],"azur")

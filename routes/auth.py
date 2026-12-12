@@ -177,7 +177,8 @@ async def login(request: Request, db: Session = Depends(get_db)):
     except HTTPException:
         raise
     except Exception as e:
-        print("LOGIN ERROR:", repr(e))
+        # Avoid SQL parameters and internal details in TEST logs.
+        print("LOGIN ERROR:", type(e).__name__)
         return JSONResponse(
             status_code=500,
             content={"detail": "Erreur interne lors de la connexion"},

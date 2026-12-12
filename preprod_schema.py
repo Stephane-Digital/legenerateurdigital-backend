@@ -91,14 +91,17 @@ def apply_schema(conn, expected):
     entries=manifest()
     if conn.autocommit:
         raise SchemaRejected("Transactional connection required.")
+    phase="identity"
     try:
         with conn.cursor() as cur:
             _identity(cur,expected)
+            phase="session"
             cur.execute("SET LOCAL search_path TO public, pg_catalog")
             cur.execute("SET LOCAL TIME ZONE 'UTC'")
             cur.execute("SET LOCAL lock_timeout='10s'")
             cur.execute("SET LOCAL statement_timeout='60s'")
             cur.execute("SELECT pg_advisory_xact_lock(81096,1)")
+            phase="inventory"
             relations=_relations(cur)
             if MARKER in relations:
                 _check(cur,entries)
@@ -106,8 +109,10 @@ def apply_schema(conn, expected):
             else:
                 if relations:
                     raise SchemaRejected("Refusing nonempty uninitialized schema.")
-                for _,_,sql in entries:
+                for name,_,sql in entries:
+                    phase=name
                     cur.execute(sql)
+                phase="manifest"
                 cur.execute("""CREATE TABLE public.lgd_preprod_schema_manifest (
                     path TEXT PRIMARY KEY, sha256 TEXT NOT NULL,
                     version TEXT NOT NULL, installed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -115,13 +120,19 @@ def apply_schema(conn, expected):
                 cur.execute("REVOKE ALL ON public.lgd_preprod_schema_manifest FROM PUBLIC")
                 cur.executemany("INSERT INTO public.lgd_preprod_schema_manifest(path,sha256,version) VALUES (%s,%s,%s)",
                     [(name,digest,VERSION) for name,digest,_ in entries])
+                phase="verification"
                 _check(cur,entries)
                 result="installed"
         conn.commit()
         return result
-    except Exception:
+    except SchemaRejected:
         conn.rollback()
-        raise SchemaRejected("Schema initialization or validation rejected.") from None
+        raise
+    except Exception as exc:
+        conn.rollback()
+        # Only fixed phase, exception class and standardized SQLSTATE; no SQL or DSN.
+        code=getattr(exc,"pgcode",None) or "none"
+        raise SchemaRejected(f"Schema initialization rejected: {phase}; {type(exc).__name__}; SQLSTATE {code}.") from None
 
 
 def verify_schema(conn,expected):

@@ -1257,6 +1257,17 @@ class B73MemoryWriteSafetyTests(unittest.TestCase):
                 conn.execute(text("DROP SCHEMA lgd_b73bis_ci"))
 
 
+class B73C2StorageIntegrationTests(unittest.TestCase):
+    def test_committed_lifecycle_with_scoped_provider(self):
+        from scripts.preprod.r2_business_integration import exercise
+        sys.path.insert(0,str(ROOT / 'tests'))
+        from test_r2_business_scope import MemoryProvider
+        provider=MemoryProvider()
+        exercise(engine,provider.factory)
+        self.assertEqual(provider.objects,{})
+        self.assertGreater(provider.clients,10)
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

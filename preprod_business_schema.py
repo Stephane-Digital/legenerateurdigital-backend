@@ -96,3 +96,29 @@ def install(conn,expected):
     except Exception:
         conn.rollback()
         raise core.SchemaRejected("TEST Business schema install refused") from None
+
+
+def hosted_schema(config,*,apply=False):
+    """Pinned Render TEST identity; explicit maintenance or read-only verify."""
+    import psycopg2
+    import preprod_bootstrap as boot
+    boot.verify_database(config)
+    conn=None
+    try:
+        conn=psycopg2.connect(host=config.host,port=5432,dbname=boot.DB,user=boot.ROLE,
+            password=config.password,sslmode="require",connect_timeout=5,
+            options="-c statement_timeout=60000" if apply else "-c statement_timeout=5000 -c default_transaction_read_only=on")
+        if not conn.info.ssl_in_use:
+            raise core.SchemaRejected("TEST SSL required")
+        conn.set_session(readonly=not apply,autocommit=False)
+        if apply:
+            result=install(conn,(boot.DB,boot.ROLE))
+            print("LGD TEST BUSINESS SCHEMA "+result.upper(),flush=True)
+        else:
+            verify(conn,(boot.DB,boot.ROLE))
+            conn.rollback()
+    except Exception:
+        raise boot.PreprodRejected("TEST Business schema unavailable") from None
+    finally:
+        if conn is not None:
+            conn.close()

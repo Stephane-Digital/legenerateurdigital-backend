@@ -1,4 +1,5 @@
 """Bounded local extraction. No AI, network, or persistent extracted text."""
+import os
 import io
 import json
 import subprocess
@@ -23,7 +24,8 @@ def extract_document(filename, payload):
         proc = subprocess.run(
             [sys.executable, "-m", "services.business_document_extraction", suffix],
             input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=20, check=False,
+            timeout=20, check=False, close_fds=True,
+            env={"PATH":os.defpath,"LANG":"C.UTF-8","LC_ALL":"C.UTF-8","PYTHONNOUSERSITE":"1"},
         )
         if proc.returncode or len(proc.stdout) > 700_000:
             raise ExtractionError("extraction_failed")

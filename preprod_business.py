@@ -80,6 +80,10 @@ def reject_python_egress(event,args):
             from preprod_b5 import permits
             if permits(event,args):
                 return
+        if os.getenv("LGD_PREPROD_R2_MODE")=="business-storage-test-v1":
+            from preprod_r2_runtime import permits as permits_r2
+            if permits_r2(event,args):
+                return
         raise PermissionError("Preproduction outbound Python network disabled")
 
 
@@ -122,7 +126,7 @@ def _database_guard():
     engine.dispose()
 
 
-def build_api(access_key, health_check):
+def build_api(access_key, health_check, storage=None, storage_engine=None):
     # Called only by validated Render startup or disposable CI.
     from routes import auth,auth_activation,ai_quota,admin_trial_shield
     from services.auth_service import get_current_user as bearer_user
@@ -144,6 +148,11 @@ def build_api(access_key, health_check):
     if seen!=ALLOWED:
         raise boot.PreprodRejected("Unexpected business route inventory.")
     app.include_router(selected)
+    if storage is not None:
+        from preprod_business_assets import install
+        if storage_engine is None:
+            from database import engine as storage_engine
+        install(app,storage,storage_engine)
 
     # Avoid legacy display fallback and automatic quota allocation during GET.
     @app.get("/ai-quota/")
@@ -160,6 +169,8 @@ def build_api(access_key, health_check):
         result = {"status":"ok","environment":"test","database":"verified","schema":schema.VERSION,
                 "mode":"business_core","business_routes":True,"external_services":"disabled"}
 
+        if storage is not None:
+            result.update(external_services="r2_test_only",business_storage="ready")
         if os.getenv("LGD_PREPROD_B5")=="live-rollback-v1":
             result["external_services"]="turnstile_test_only"
             result["b5"]="ready"
@@ -202,7 +213,7 @@ def build_api(access_key, health_check):
         return response
 
     app.add_middleware(CORSMiddleware,allow_origins=[ORIGIN],allow_credentials=False,
-        allow_methods=["GET","POST"],allow_headers=["Authorization","Content-Type","X-LGD-Preprod-Key","X-LGD-Admin-Key"])
+        allow_methods=["GET","POST"]+(["DELETE"] if storage is not None else []),allow_headers=["Authorization","Content-Type","X-LGD-Preprod-Key","X-LGD-Admin-Key"])
     return app
 
 
@@ -210,12 +221,29 @@ def create_app():
     runtime=load_runtime()
     verify_installed(runtime.db)
     try:
+        from preprod_r2_runtime import load_config as storage_config, TestStorage
+        from preprod_business_schema import hosted_schema
+        config=storage_config(os.environ)
+        init=os.getenv("LGD_PREPROD_BUSINESS_SCHEMA_INIT","off")
+        if init not in ("off","apply-v1"):
+            raise boot.PreprodRejected("Invalid TEST Business schema mode")
+        if init=="apply-v1":
+            if config is not None or any(os.getenv("LGD_PREPROD_"+k,"off")!="off" for k in ("B2","B3","B4","B5","B6")):
+                raise boot.PreprodRejected("TEST Business schema requires exclusive maintenance")
+            hosted_schema(runtime.db,apply=True)
+        if config is not None:
+            hosted_schema(runtime.db)
+        storage=TestStorage(config) if config is not None else None
+        def health_check():
+            verify_installed(runtime.db)
+            if storage is not None:
+                hosted_schema(runtime.db)
         configure_runtime(runtime)
         sys.addaudithook(reject_python_egress)
         _database_guard()
         from services.trial_email_service import _load_lists
         _load_lists()
-        app=build_api(runtime.keys[0],lambda:verify_installed(runtime.db))
+        app=build_api(runtime.keys[0],health_check,storage=storage)
         action = os.getenv("LGD_PREPROD_B2", "off")
         b3 = os.getenv("LGD_PREPROD_B3", "off")
         b4 = os.getenv("LGD_PREPROD_B4", "off")

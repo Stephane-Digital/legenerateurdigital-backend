@@ -56,10 +56,10 @@ class RuntimeStorageTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 c.get_object(Bucket=r2.BUCKET,Key=KEY)
             self.assertEqual(conn.request.call_count,2)
-        with patch.object(c,"_request",side_effect=[404,200,204,404]) as req:
+        with patch.object(c,"_request",side_effect=[200,204,404]) as req:
             c.put_object(Bucket=r2.BUCKET,Key=KEY,Body=b"x",ContentType="application/octet-stream")
             c.delete_object(Bucket=r2.BUCKET,Key=KEY)
-            self.assertEqual([x.args[0] for x in req.call_args_list],["HEAD","PUT","DELETE","HEAD"])
+            self.assertEqual([x.args[0] for x in req.call_args_list],["PUT","DELETE","HEAD"])
 
     def test_egress_scope_and_private_ip_refusal(self):
         host=r2.load_config(LIVE).host
@@ -89,3 +89,15 @@ class RuntimeStorageTests(unittest.TestCase):
         with patch.object(r2.socket,"getaddrinfo",return_value=[(socket.AF_INET,socket.SOCK_STREAM,6,"",target)]),patch.object(r2.socket,"socket",return_value=sock):
             self.assertIs(r2._connect(host,(host,443),1),sock)
         self.assertFalse(r2.permits("socket.connect",(sock,target)))
+
+    def test_conditional_put_signed_and_conflict_refused(self):
+        c=r2.TestStorage(r2.load_config(LIVE))
+        with patch.object(r2.http.client,"HTTPSConnection") as factory:
+            conn=factory.return_value
+            conn.getresponse.return_value.status=412
+            with self.assertRaises(RuntimeError):
+                c.put_object(Bucket=r2.BUCKET,Key=KEY,Body=b"x",ContentType="application/octet-stream")
+            conn.request.assert_called_once()
+            headers=conn.request.call_args.kwargs["headers"]
+            self.assertEqual(headers["If-None-Match"],"*")
+            self.assertIn("if-none-match",headers["Authorization"])

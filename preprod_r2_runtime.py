@@ -1,4 +1,4 @@
-"""C2 C.1: TEST-only signed R2 transport candidate, not installed in runtime yet."""
+"""C2 C.1: TEST-only signed R2 transport for the isolated hosted runtime."""
 from dataclasses import dataclass, field
 import http.client
 import io
@@ -124,7 +124,7 @@ class TestStorage:
         path="/"+BUCKET+"/"+key
         headers={"Host":host}
         if method=="PUT":
-            headers.update({"Content-Type":"application/octet-stream","Content-Length":str(len(payload))})
+            headers.update({"Content-Type":"application/octet-stream","Content-Length":str(len(payload)), "If-None-Match":"*"})
         request=AWSRequest(method=method,url="https://"+host+path,data=payload,headers=headers)
         S3SigV4Auth(Credentials(self.config.access,self.config.secret),"s3","auto").add_auth(request)
         connection=http.client.HTTPSConnection(host,443,timeout=10,context=ssl.create_default_context())
@@ -147,8 +147,6 @@ class TestStorage:
     def put_object(self, *, Bucket, Key, Body, ContentType):
         if ContentType != "application/octet-stream":
             raise ValueError("Unsupported TEST content type")
-        if self._request("HEAD",Bucket,Key)!=404:
-            raise RuntimeError("TEST object already exists")
         self._request("PUT",Bucket,Key,Body)
 
     def get_object(self, *, Bucket, Key):

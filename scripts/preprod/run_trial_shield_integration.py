@@ -1268,6 +1268,114 @@ class B73C2StorageIntegrationTests(unittest.TestCase):
         self.assertGreater(provider.clients,10)
 
 
+class B73C2HostedHttpTests(unittest.TestCase):
+    def test_http_identity_lifecycle_and_isolation(self):
+        import io,json
+        from uuid import uuid4
+        from fastapi.testclient import TestClient
+        import preprod_business as runtime
+        import preprod_business_schema as bs
+        from preprod_business_assets import MAX_REQUEST
+        from services.auth_service import create_access_token
+        from routes import business_assets as assets
+        from preprod_r2_runtime import BUCKET
+        from services.user_entitlements import set_base_plan
+
+        class Storage:
+            def __init__(self):
+                self.objects={}
+                self.calls=0
+            def put_object(self,*,Bucket,Key,Body,ContentType):
+                assert Bucket==BUCKET and Key not in self.objects
+                self.calls+=1
+                self.objects[Key]=Body
+            def get_object(self,*,Bucket,Key):
+                assert Bucket==BUCKET
+                self.calls+=1
+                return {"Body":io.BytesIO(self.objects[Key])}
+            def delete_object(self,*,Bucket,Key):
+                assert Bucket==BUCKET
+                self.calls+=1
+                self.objects.pop(Key,None)
+        provider=Storage()
+        raw=engine.raw_connection()
+        try:
+            self.assertEqual(bs.install(raw.driver_connection,("lgd_trial_shield_ci","lgd_test")),"installed")
+        finally:
+            raw.close()
+        uids=[]
+        emails=["lgd-r2-"+uuid4().hex+"@example.invalid" for _ in range(2)]+["non-synthetic-"+uuid4().hex+"@example.invalid"]
+        try:
+            with engine.begin() as conn:
+                for email in emails:
+                    uid=conn.execute(text("INSERT INTO public.users(email,full_name) VALUES (:email,'Synthetic TEST') RETURNING id"),dict(email=email)).scalar_one()
+                    uids.append(uid)
+                    conn.execute(text("INSERT INTO public.user_plan_state(user_id,base_plan) VALUES (:uid,'pro')"),dict(uid=uid))
+                    profile={"coach_v2":{"context":{"startedAtISO":"2026-12-13T00:00:00Z"}}}
+                    conn.execute(text("INSERT INTO lgd_preprod_business.coach_profiles(user_id,profile_json,created_at,updated_at) VALUES (:uid,:p,now(),now())"),dict(uid=uid,p=json.dumps(profile)))
+            headers=[{"X-LGD-Preprod-Key":"test-key","Authorization":"Bearer "+create_access_token({"sub":str(uid),"user_id":uid,"email":email})} for uid,email in zip(uids,emails)]
+            def app():
+                return runtime.build_api("test-key",lambda:None,storage=provider,storage_engine=engine)
+            ids=[]
+            with patch.dict(os.environ,{"LGD_PREPROD_RUNTIME":"business-v1","LGD_PREPROD_B5":"off","LGD_PREPROD_B6":"off"}):
+                with TestClient(runtime.build_api("test-key",lambda:None)) as off:
+                    self.assertEqual(off.get("/business-assets",headers=headers[0]).status_code,404)
+                with TestClient(app()) as client:
+                    self.assertEqual(client.get("/health").json()["business_storage"],"ready")
+                    self.assertEqual(client.get("/business-assets").status_code,401)
+                    self.assertEqual(client.get("/business-assets",headers={"X-LGD-Preprod-Key":"test-key"}).status_code,401)
+                    self.assertEqual(client.get("/business-assets",headers=headers[2]).status_code,403)
+                    self.assertEqual(client.get("/business-assets",headers=headers[0]|{"Origin":"https://example.invalid"}).status_code,403)
+                    self.assertEqual(client.post("/business-assets",headers=headers[0]|{"content-length":str(MAX_REQUEST+1)},content=b"x").status_code,413)
+                    self.assertEqual(provider.calls,0)
+                    for i in range(2):
+                        res=client.post("/business-assets",headers=headers[i],files={"file":("test.txt",("synthetic-"+str(i)).encode(),"text/plain")})
+                        self.assertEqual(res.status_code,201,res.text)
+                        ids.append(res.json()["id"])
+                        res=client.post("/business-assets/"+ids[i]+"/extract",headers=headers[i])
+                        self.assertEqual(res.status_code,200,res.text)
+                        self.assertFalse(res.json()["memory_hit"])
+                    for i in range(2):
+                        own="/business-assets/"+ids[i]
+                        other="/business-assets/"+ids[1-i]
+                        before=provider.calls
+                        self.assertEqual(client.get(other+"/download",headers=headers[i]).status_code,404)
+                        self.assertEqual(client.post(other+"/extract",headers=headers[i]).status_code,404)
+                        self.assertEqual(client.delete(other,headers=headers[i]).status_code,404)
+                        self.assertEqual(provider.calls,before)
+                        self.assertEqual([x["id"] for x in client.get("/business-assets",headers=headers[i]).json()["items"]],[ids[i]])
+                        self.assertEqual(client.get(own+"/download",headers=headers[i]).content,("synthetic-"+str(i)).encode())
+                    with SessionLocal() as db:
+                        set_base_plan(db,user_id=uids[0],base_plan="canceled",source="ci_http")
+                        db.commit()
+                engine.dispose()
+                with TestClient(app()) as fresh:
+                    self.assertEqual(fresh.get("/business-assets/"+ids[0]+"/download",headers=headers[0]).content,b"synthetic-0")
+                    self.assertTrue(fresh.post("/business-assets/"+ids[0]+"/extract",headers=headers[0]).json()["memory_hit"])
+                    with SessionLocal() as db:
+                        set_base_plan(db,user_id=uids[0],base_plan="pro",source="ci_http")
+                        db.commit()
+                    self.assertEqual(fresh.get("/business-assets/"+ids[0]+"/download",headers=headers[0]).content,b"synthetic-0")
+                    for i in range(2):
+                        self.assertEqual(fresh.delete("/business-assets/"+ids[i],headers=headers[i]).status_code,200)
+                    self.assertEqual(provider.objects,{})
+                with engine.connect() as conn:
+                    self.assertEqual(conn.execute(text("SELECT count(*) FROM lgd_preprod_business.business_assets")).scalar_one(),0)
+                    self.assertEqual(conn.execute(text("SELECT count(*) FROM lgd_preprod_business.business_document_memory")).scalar_one(),0)
+                    self.assertEqual(conn.execute(text("SELECT current_schema()")).scalar_one(),"public")
+            print("LGD C2C2 HTTP: key+JWT isolation lifecycle extraction verified",flush=True)
+        finally:
+            with engine.begin() as conn:
+                conn.execute(text("DROP TABLE lgd_preprod_business.business_document_memory"))
+                conn.execute(text("DROP TABLE lgd_preprod_business.business_assets"))
+                conn.execute(text("DROP TABLE lgd_preprod_business.coach_profiles"))
+                conn.execute(text("DROP TABLE lgd_preprod_business.schema_manifest"))
+                conn.execute(text("DROP SCHEMA lgd_preprod_business"))
+                for uid in uids:
+                    conn.execute(text("DELETE FROM public.user_plan_state WHERE user_id=:uid"),dict(uid=uid))
+                    conn.execute(text("DELETE FROM public.users WHERE id=:uid"),dict(uid=uid))
+
+
 class B73C2HostedSchemaTests(unittest.TestCase):
     def test_additive_schema_replay_and_core_manifest(self):
         import preprod_business_schema as business_schema

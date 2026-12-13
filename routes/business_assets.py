@@ -1,4 +1,5 @@
 """Private Business assets, independent of legacy library."""
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -23,6 +24,14 @@ MAX_COUNT = 200
 EXTRACTOR_VERSION = 1
 FIELDS = "id, project_scope, filename, size_bytes, sha256, state, created_at"
 
+# Only the separately guarded TEST wrapper sets this context; never HTTP input.
+_preprod_storage = ContextVar("business_assets_preprod_storage", default=None)
+
+
+def storage_client():
+    bound = _preprod_storage.get()
+    return bound if bound is not None else _client()
+
 
 def owner(user):
     try:
@@ -35,6 +44,9 @@ def owner(user):
 
 
 def schema(db):
+    if _preprod_storage.get() is not None:
+        # Hosted TEST schema is installed/verified explicitly; no lazy DDL.
+        return
     db.execute(text("SELECT pg_advisory_xact_lock(731032, 0)"))
     db.execute(text("""
         CREATE TABLE IF NOT EXISTS business_assets (
@@ -119,7 +131,7 @@ def upload_asset(file: UploadFile = File(...), db: Session = Depends(get_db),
     aid = uuid4()
     digest = hashlib.sha256(payload).hexdigest()
     try:
-        client, bucket = _client()
+        client, bucket = storage_client()
         lock(db, uid)
         count, used = db.execute(text("SELECT count(*), coalesce(sum(size_bytes),0) FROM business_assets WHERE user_id=:uid"), {"uid": uid}).one()
         if count >= MAX_COUNT or used + len(payload) > MAX_ACCOUNT:
@@ -157,7 +169,7 @@ def download_asset(asset_id: UUID, db: Session = Depends(get_db),
     if row["state"] != "ready":
         raise HTTPException(409, "Fichier indisponible")
     try:
-        client, bucket = _client()
+        client, bucket = storage_client()
         obj = client.get_object(Bucket=bucket, Key=asset_key(uid, asset_id))
         body = obj["Body"]
         try:
@@ -187,7 +199,7 @@ def delete_asset(asset_id: UUID, db: Session = Depends(get_db),
                    {"id": str(asset_id)})
         db.commit()
         lookup(db, uid, asset_id, True)
-        client, bucket = _client()
+        client, bucket = storage_client()
         client.delete_object(Bucket=bucket, Key=asset_key(uid, asset_id))
         db.execute(text("DELETE FROM business_assets WHERE id=:id AND user_id=:uid"),
                    {"id": str(asset_id), "uid": uid})
@@ -228,7 +240,7 @@ def extract_asset(asset_id: UUID, db: Session = Depends(get_db),
                              "memory_hit": True},
                             headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
     try:
-        client, bucket = _client()
+        client, bucket = storage_client()
         body = client.get_object(Bucket=bucket, Key=asset_key(uid, asset_id))["Body"]
         try:
             payload = body.read(MAX_FILE + 1)

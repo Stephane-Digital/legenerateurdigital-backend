@@ -24,7 +24,7 @@ def exercise(engine, factory, report=print):
     url = engine.url
     require(os.getenv("LGD_PREPROD_ISOLATED") == "1"
             and url.host == "127.0.0.1" and url.database == "lgd_trial_shield_ci"
-            and url.username == "lgd_test", "Disposable database only")
+            and url.username == "lgd_test" and url.port == 5432, "Disposable database only")
     schema = "lgd_b73c2_" + uuid4().hex
     emails = ["b73c2-" + uuid4().hex + "@example.invalid" for _ in range(2)]
     storage = ScopedStorage(factory)
@@ -36,10 +36,10 @@ def exercise(engine, factory, report=print):
         require(tuple(row[:3]) == ("lgd_trial_shield_ci","lgd_test","lgd_test")
                 and 180000 <= int(row[3]) < 190000, "Database identity mismatch")
 
-    def session(fn):
+    def session(fn, *, scoped=True):
         with engine.begin() as conn:
             identity(conn)
-            conn.execute(text("SET LOCAL search_path TO " + schema + ", public"))
+            conn.execute(text("SET LOCAL search_path TO " + (schema + ", public" if scoped else "public")))
             with Session(bind=conn, join_transaction_mode="create_savepoint",
                          expire_on_commit=False) as db:
                 result = fn(db)
@@ -70,7 +70,7 @@ def exercise(engine, factory, report=print):
     def verify_access(allowed, codes=()):
         for index,uid in enumerate(uids):
             try:
-                result = session(lambda db: require_generation_access(db,uid))
+                result = session(lambda db: require_generation_access(db,uid), scoped=False)
             except HTTPException as exc:
                 require(not allowed and exc.status_code == 402 and exc.detail["code"] == codes[index],
                         "Unexpected generation denial")
@@ -78,7 +78,7 @@ def exercise(engine, factory, report=print):
                 require(allowed and result["allowed"],"Unexpected generation access")
 
     def plan(uid,value):
-        session(lambda db: set_base_plan(db,user_id=uid,base_plan=value,source="ci_b73c2"))
+        session(lambda db: set_base_plan(db,user_id=uid,base_plan=value,source="ci_b73c2"), scoped=False)
 
     try:
         with engine.begin() as conn:

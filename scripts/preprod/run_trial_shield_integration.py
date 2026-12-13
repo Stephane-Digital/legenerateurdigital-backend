@@ -1376,6 +1376,84 @@ class B73C2HostedHttpTests(unittest.TestCase):
                     conn.execute(text("DELETE FROM public.users WHERE id=:uid"),dict(uid=uid))
 
 
+class B73C3DOperatorTests(unittest.TestCase):
+    def test_operator_and_http_probe(self):
+        import io
+        from uuid import uuid4
+        from fastapi.testclient import TestClient
+        import preprod_business as runtime
+        import preprod_business_schema as bs
+        import preprod_b73c3d as diag
+        from preprod_r2_runtime import BUCKET,ConditionalConflict
+        from scripts.preprod import b73c3d_http_probe as probe
+        class Storage:
+            def __init__(self): self.objects={}
+            def put_object(self,*,Bucket,Key,Body,ContentType):
+                assert Bucket==BUCKET
+                if Key in self.objects: raise ConditionalConflict()
+                self.objects[Key]=Body
+            def get_object(self,*,Bucket,Key):
+                assert Bucket==BUCKET
+                return {"Body":io.BytesIO(self.objects[Key])}
+            def delete_object(self,*,Bucket,Key):
+                assert Bucket==BUCKET
+                del self.objects[Key]
+        provider=Storage()
+        run=uuid4()
+        raw=engine.raw_connection()
+        try:
+            bs.install(raw.driver_connection,("lgd_trial_shield_ci","lgd_test"))
+        finally:
+            raw.close()
+        def app():
+            instance=runtime.build_api("test-key",lambda:None,storage=provider,storage_engine=engine)
+            diag.install(instance,provider,engine,"test-admin",hosted=False)
+            return instance
+        class LocalApi:
+            def __init__(self,client): self.client=client
+            def request(self,method,path,*,token=None,data=None,content_type=None,operator=False,access=True):
+                headers={}
+                if access: headers["X-LGD-Preprod-Key"]="test-key"
+                if operator: headers["X-LGD-Admin-Key"]="test-admin"
+                if token: headers["Authorization"]="Bearer "+token
+                if content_type: headers["Content-Type"]=content_type
+                res=self.client.request(method,path,headers=headers,content=data)
+                return res.status_code,res.content
+        notes=[]
+        try:
+            with patch.dict(os.environ,{"LGD_PREPROD_RUNTIME":"business-v1","LGD_PREPROD_B5":"off","LGD_PREPROD_B6":"off"}):
+                with TestClient(app()) as client:
+                    api=LocalApi(client)
+                    self.assertEqual(api.request("POST",probe.ROOT+str(run)+"/create",operator=True,access=False,data=b"")[0],401)
+                    probe.run_d(api,run,notes.append)
+                    self.assertEqual(len(provider.objects),2)
+                    self.assertEqual(api.request("POST",probe.ROOT+str(run)+"/cleanup",operator=True,data=b"")[0],409)
+                    self.assertEqual(api.request("POST",probe.ROOT+str(uuid4())+"/create",operator=True,data=b"")[0],409)
+                engine.dispose()
+                with TestClient(app()) as fresh:
+                    probe.run_e(LocalApi(fresh),run,notes.append)
+                    self.assertEqual(provider.objects,{})
+                self.assertTrue(any("B73C3D HTTP SUCCESS" in x for x in notes))
+                self.assertTrue(any("B73C3E CLEANUP SUCCESS" in x for x in notes))
+                with engine.connect() as c:
+                    self.assertEqual(c.execute(text("SELECT count(*) FROM public.user_plan_state WHERE source=:s"),dict(s=diag.marker(run))).scalar_one(),0)
+                print("LGD B73C3D CI: operator / HTTP probe / expiry / cleanup verified",flush=True)
+        finally:
+            with engine.begin() as c:
+                c.execute(text("DELETE FROM lgd_preprod_business.business_document_memory"))
+                c.execute(text("DELETE FROM lgd_preprod_business.business_assets"))
+                c.execute(text("DROP TABLE lgd_preprod_business.business_document_memory"))
+                c.execute(text("DROP TABLE lgd_preprod_business.business_assets"))
+                c.execute(text("DROP TABLE lgd_preprod_business.coach_profiles"))
+                c.execute(text("DROP TABLE lgd_preprod_business.schema_manifest"))
+                c.execute(text("DROP SCHEMA lgd_preprod_business"))
+                for label in ("A","B"):
+                    email=diag.email_for(run,label)
+                    c.execute(text("DELETE FROM public.pending_access WHERE email=:e AND source_event=:s"),dict(e=email,s=diag.marker(run)))
+                    c.execute(text("DELETE FROM public.user_plan_state WHERE source=:s"),dict(s=diag.marker(run)))
+                    c.execute(text("DELETE FROM public.users WHERE email=:e"),dict(e=email))
+
+
 class B73C2HostedSchemaTests(unittest.TestCase):
     def test_additive_schema_replay_and_core_manifest(self):
         import preprod_business_schema as business_schema

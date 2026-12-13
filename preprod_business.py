@@ -234,6 +234,8 @@ def create_app():
         if config is not None:
             hosted_schema(runtime.db)
         storage=TestStorage(config) if config is not None else None
+        from preprod_b73c3d import enabled as diagnostic_enabled
+        diagnostic=diagnostic_enabled(os.environ,storage)
         def health_check():
             verify_installed(runtime.db)
             if storage is not None:
@@ -244,6 +246,11 @@ def create_app():
         from services.trial_email_service import _load_lists
         _load_lists()
         app=build_api(runtime.keys[0],health_check,storage=storage)
+        if diagnostic:
+            from database import engine
+            from preprod_b73c3d import install
+            install(app,storage,engine,runtime.keys[2])
+            print("LGD B73C3D DIAGNOSTIC READY",flush=True)
         action = os.getenv("LGD_PREPROD_B2", "off")
         b3 = os.getenv("LGD_PREPROD_B3", "off")
         b4 = os.getenv("LGD_PREPROD_B4", "off")

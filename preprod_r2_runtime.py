@@ -101,6 +101,10 @@ def _connect(host,address,timeout,source_address=None):
     raise OSError("TEST R2 connection unavailable")
 
 
+class ConditionalConflict(RuntimeError):
+    """Fixed R2 conditional-write rejection, no provider body or credentials."""
+
+
 class TestStorage:
     """Four S3 operations only, exact TEST path, TLS, no redirect or proxy."""
     def __init__(self, config):
@@ -133,6 +137,8 @@ class TestStorage:
             connection.request(method,path,body=payload if method=="PUT" else None,headers=dict(request.headers.items()))
             response=connection.getresponse()
             expected={"PUT":(200,),"GET":(200,),"HEAD":(200,404),"DELETE":(200,204)}[method]
+            if method=="PUT" and response.status==412:
+                raise ConditionalConflict("TEST R2 conditional write refused")
             if response.status not in expected:
                 raise RuntimeError("TEST R2 operation rejected")
             if method=="GET":

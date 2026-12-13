@@ -73,7 +73,8 @@ jobs:
           python -c "import sys; sys.path.insert(0,'tests'); from test_r2_business_scope import MemoryProvider; from scripts.preprod.run_trial_shield_integration import setup_schema, engine; from scripts.preprod.r2_business_integration import exercise; setup_schema(); p=MemoryProvider(); exercise(engine,p.factory); assert not p.objects; print('LGD B73C2 PREFLIGHT SUCCESS')"
   real-test:
     needs: preflight
-    if: github.ref == 'refs/heads/test/ter-4-2-a-trial-expiration' && github.event_name == 'push' && github.repository == 'Stephane-Digital/legenerateurdigital-backend' && github.event.head_commit.message == 'B7.3 C.2 B: authorize live R2 diagnostic'
+    if: >-
+      github.ref == 'refs/heads/test/ter-4-2-a-trial-expiration' && github.event_name == 'push' && github.repository == 'Stephane-Digital/legenerateurdigital-backend' && github.event.head_commit.message == 'B7.3 C.2 B: authorize live R2 diagnostic'
     environment: lgd-r2-test-diagnostic
     runs-on: ubuntu-latest
     timeout-minutes: 12

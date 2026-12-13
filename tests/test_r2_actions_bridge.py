@@ -33,3 +33,44 @@ class HandoffTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare(env)
             self.assertTrue(all(k not in env for k in SECRET_NAMES))
+
+
+    def test_fixed_codes_and_no_secret_values(self):
+        for name, value, code in (
+            ("GITHUB_ACTIONS", "", "CI_CONTEXT_INVALID"),
+            ("GITHUB_EVENT_NAME", "pull_request", "EVENT_INVALID"),
+            ("GITHUB_REF", "refs/heads/main", "BRANCH_INVALID"),
+            ("GITHUB_REPOSITORY", "fork/repo", "REPOSITORY_INVALID"),
+            ("LGD_B73C2_ARMED", "TEST LGD R2 UNIQUEMENT", "ARMED_INVALID"),
+            ("LGD_B73C2_ARMED", "", "ARMED_INVALID"),
+            ("LGD_B73C2_LIVE", "", "LIVE_MODE_INVALID"),
+            ("LGD_PREPROD_ISOLATED", "", "ISOLATION_INVALID"),
+            (SECRET_NAMES[0], "", "ENDPOINT_MISSING"),
+            (SECRET_NAMES[1], "", "ACCESS_MISSING"),
+            (SECRET_NAMES[2], "", "SECRET_MISSING"),
+            (SECRET_NAMES[0], "https://example.invalid/private", "ENDPOINT_FORMAT_INVALID"),
+            (SECRET_NAMES[0], "https://"+"a"*32+".r2.cloudflarestorage.com", "ENDPOINT_FORMAT_INVALID"),
+            (SECRET_NAMES[0], "https://"+"a"*32+".eu.r2.cloudflarestorage.com/lgd-business-assets-test", "ENDPOINT_FORMAT_INVALID"),
+            (SECRET_NAMES[1], "not-a-valid-key", "ACCESS_FORMAT_INVALID"),
+            (SECRET_NAMES[2], "not-a-valid-secret", "SECRET_FORMAT_INVALID"),
+        ):
+            with self.subTest(field=name, code=code):
+                env = fixture()
+                env[name] = value
+                with self.assertRaises(ValueError) as err:
+                    prepare(env)
+                self.assertEqual(str(err.exception), code)
+                self.assertTrue(all(k not in env for k in SECRET_NAMES))
+
+    def test_main_prints_only_fixed_code_and_never_launches_child_on_refusal(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from scripts.preprod.r2_actions_bridge import main
+        env = fixture()
+        env["LGD_B73C2_ARMED"] = "wrong"
+        out = io.StringIO()
+        with patch.dict("os.environ", env, clear=True), patch("subprocess.run") as child, redirect_stdout(out):
+            self.assertEqual(main(), 1)
+            child.assert_not_called()
+        self.assertEqual(out.getvalue(), "LGD_B73C2 HANDOFF REFUSED ARMED_INVALID\n")

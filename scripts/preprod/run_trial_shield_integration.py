@@ -1160,6 +1160,103 @@ class B73CoachMemoryTests(unittest.TestCase):
             self.assertIsNone(conn.execute(text("SELECT to_regnamespace('lgd_b73_memory_ci')")).scalar_one())
 
 
+class B73MemoryWriteSafetyTests(unittest.TestCase):
+    def test_concurrent_profile_updates_and_history_contract(self):
+        import json
+        from sqlalchemy.orm import Session
+        from models.coach_profile_model import CoachProfile
+        from models.content_history_model import ContentHistory
+        from services.coach_profile_service import write_profile_patch, write_profile_replace, patch_business_project, read_profile
+        from services.alex_conversation_service import AlexConversationArchive, append_exchange
+        from routes.content_history import list_history
+
+        emails=("ci-b73bis-a@example.invalid","ci-b73bis-b@example.invalid")
+        for email,token in zip(emails,("ci-b73bis-a","ci-b73bis-b")):
+            seed(email,token)
+            with patch.dict(os.environ,{"LGD_SIO_V2_APPLY_MODE":"off"}):
+                self.assertEqual(submit(token).status_code,200)
+        with engine.begin() as conn:
+            self.assertEqual(conn.execute(text("SELECT current_database(),current_user")).one(),
+                             ("lgd_trial_shield_ci","lgd_test"))
+            uids=[conn.execute(text("SELECT id FROM public.users WHERE email=:email"),
+                               {"email":email}).scalar_one() for email in emails]
+            conn.execute(text("CREATE SCHEMA lgd_b73bis_ci"))
+            conn.execute(text("SET LOCAL search_path TO lgd_b73bis_ci, public"))
+            for table in (CoachProfile.__table__,AlexConversationArchive.__table__,ContentHistory.__table__):
+                table.create(bind=conn)
+        def run(fn,*args,**kwargs):
+            with engine.connect() as conn:
+                # The connection owns the schema setting. A rollback on exit
+                # prevents a test search path from leaking through the pool.
+                conn.execute(text("SET search_path TO lgd_b73bis_ci, public"))
+                with Session(bind=conn,join_transaction_mode="create_savepoint",expire_on_commit=False) as db:
+                    result=fn(db,*args,**kwargs)
+                    db.commit()
+                conn.commit()
+                conn.execute(text("RESET search_path"))
+                conn.commit()
+                return result
+        try:
+            uid,other=uids
+            scope="2026-12-01T12:00:00Z"
+            initial={"coach_v2":{"context":{"startedAtISO":scope,"offerDescription":"CI offer"}},
+                     "alex_business_project":{"offerDescription":"CI offer","business_memory_v4":{}}}
+            run(write_profile_replace,uid,initial)
+            identity={"_conversation_project_scope":scope,"offerDescription":"CI offer"}
+            run(append_exchange,uid,"Préparer le sommaire","Sommaire CI",project_changed=True,active_project=identity)
+            run(append_exchange,uid,"Le sommaire me convient.","Noté",active_project=identity)
+            stale=run(read_profile,uid)
+            original=stale["alex_business_project"]["business_memory_v4"]
+            self.assertTrue(original["deliverables"])
+            run(write_profile_patch,uid,{"alex_conversation_v1":None,"alex_business_project":{"business_memory_v4":None}})
+            run(write_profile_replace,uid,{"coach_v2":stale["coach_v2"],
+                   "alex_conversation_v1":{"messages":[]},"alex_business_project":{"business_memory_v4":{}}})
+            after=run(read_profile,uid)
+            self.assertEqual(after["alex_business_project"]["business_memory_v4"],original)
+            self.assertEqual(after["alex_conversation_v1"],stale["alex_conversation_v1"])
+            barrier=Barrier(2)
+            def mission():
+                barrier.wait(timeout=10)
+                run(patch_business_project,uid,{"business_memory_v4":{"mission_results":{
+                    "mission_ci":{"source":"user_feedback","status":"in_progress","title":"CI"}}}})
+            def exchange():
+                barrier.wait(timeout=10)
+                run(append_exchange,uid,"Question CI","Réponse CI",active_project=identity)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a=pool.submit(mission)
+                b=pool.submit(exchange)
+                a.result(timeout=30)
+                b.result(timeout=30)
+            final=run(read_profile,uid)
+            memory=final["alex_business_project"]["business_memory_v4"]
+            self.assertEqual(memory["deliverables"],original["deliverables"])
+            self.assertEqual(memory["mission_results"]["mission_ci"]["title"],"CI")
+            self.assertEqual(final["alex_conversation_v1"]["messages"][-1]["content"],"Réponse CI")
+            run(patch_business_project,uid,{"business_memory_v4":{"revision":0,"deliverables":None,
+                "mission_results":{"mission_ci":{"source":"user_feedback","status":"declared_completed","title":"overwrite"}}}})
+            again=run(read_profile,uid)["alex_business_project"]["business_memory_v4"]
+            self.assertEqual(again["mission_results"],memory["mission_results"])
+            self.assertEqual(again["deliverables"],memory["deliverables"])
+            self.assertGreater(again["revision"],memory["revision"])
+            self.assertEqual(run(read_profile,other),{})
+            def seed_history(db):
+                for owner,action,payload in ((uid,"post",'{"prompt":"CI"}'),(uid,"legacy","raw text"),
+                                             (uid,"empty",None),(other,"private",'{"hidden":true}')):
+                    db.add(ContentHistory(user_id=owner,action=action,payload=payload))
+            run(seed_history)
+            def history(db,owner):
+                return [r.model_dump() for r in list_history(db=db,user={"id":owner})]
+            rows={r["content_type"]:r["payload"] for r in run(history,uid)}
+            self.assertEqual(rows,{"post":{"prompt":"CI"},"legacy":{"raw":"raw text"},"empty":{}})
+            self.assertEqual(len(run(history,other)),1)
+        finally:
+            with engine.begin() as conn:
+                conn.execute(text("DROP TABLE lgd_b73bis_ci.content_history"))
+                conn.execute(text("DROP TABLE lgd_b73bis_ci.alex_conversation_archive"))
+                conn.execute(text("DROP TABLE lgd_b73bis_ci.coach_profiles"))
+                conn.execute(text("DROP SCHEMA lgd_b73bis_ci"))
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

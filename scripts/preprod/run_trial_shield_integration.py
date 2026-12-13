@@ -1011,6 +1011,155 @@ class B73BusinessAssetsTests(unittest.TestCase):
             self.assertIsNone(conn.execute(text("SELECT to_regnamespace('lgd_b73_ci')")).scalar_one())
 
 
+class B73CoachMemoryTests(unittest.TestCase):
+    def test_scoped_archive_acquis_drafts_and_entitlement_transitions(self):
+        import asyncio
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from sqlalchemy.orm import Session
+        from routes import coach_ia as coach, coach_profile as profile_routes, library
+        from models.coach_profile_model import CoachProfile
+        from models.library_item_model import LibraryItem
+        from schemas.coach_profile_schema import CoachProfileReplaceIn
+        from services.alex_conversation_service import AlexConversationArchive, append_exchange, consolidated_acquis
+        from services.ai_generation_access import require_generation_access
+        from services.user_entitlements import set_base_plan
+
+        emails=("ci-b73-memory-a@example.invalid","ci-b73-memory-b@example.invalid")
+        for email,token,plan in zip(emails,("ci-b73-memory-a","ci-b73-memory-b"),("trial","pro")):
+            seed(email,token,plan)
+            with patch.dict(os.environ,{"LGD_SIO_V2_APPLY_MODE":"off"}):
+                self.assertEqual(submit(token).status_code,200)
+        with engine.connect() as conn, TemporaryDirectory(prefix="lgd-b73-ci-") as tmp:
+            outer=conn.begin()
+            try:
+                self.assertEqual(conn.execute(text("SELECT current_database(),current_user")).one(),
+                                 ("lgd_trial_shield_ci","lgd_test"))
+                uids=[conn.execute(text("SELECT id FROM public.users WHERE email=:email"),
+                                  {"email":email}).scalar_one() for email in emails]
+                conn.execute(text("CREATE SCHEMA lgd_b73_memory_ci"))
+                conn.execute(text("SET LOCAL search_path TO lgd_b73_memory_ci, public"))
+                for table in (CoachProfile.__table__,AlexConversationArchive.__table__,LibraryItem.__table__):
+                    table.create(bind=conn)
+                with patch.dict(os.environ,{"LGD_SIO_V2_APPLY_MODE":"off"}), patch.object(
+                    library,"UPLOADS_DIR",Path(tmp)), patch.object(
+                    library,"_abs_path_from_file_url",side_effect=lambda url:Path(tmp)/Path(url).name):
+                    def run(fn,**kwargs):
+                        with Session(bind=conn,join_transaction_mode="create_savepoint",
+                                     expire_on_commit=False) as db:
+                            return fn(db=db,**kwargs)
+                    def save(uid,data):
+                        with Session(bind=conn,join_transaction_mode="create_savepoint",
+                                     expire_on_commit=False) as db:
+                            return asyncio.run(library.save_draft(payload={"kind":"lgd_formaction_v1",
+                                "title":"CI draft","data":data},db=db,current_user={"id":uid}))
+                    def archive(uid,q="",before=None,limit=50):
+                        return run(coach.get_my_conversation_archive,current_user={"id":uid},
+                                   q=q,before=before,limit=limit)
+                    def snapshot():
+                        return tuple(conn.execute(text("SELECT to_jsonb(t) FROM "+table+" t ORDER BY id")).scalars().all()
+                                     for table in ("coach_profiles","alex_conversation_archive","library_items"))
+                    drafts=[]
+                    for index,uid in enumerate(uids):
+                        tag=("Alpha","Bravo")[index]
+                        scope="2026-12-0"+str(index+1)+"T12:00:00Z"
+                        offer="CI offer "+tag
+                        initial={"coach_v2":{"context":{"startedAtISO":scope,"offerDescription":offer}},
+                                 "alex_business_project":{"offerDescription":offer,
+                                    "business_memory_v4":{"deliverables":{},"decisions":{},"revision":0}}}
+                        run(profile_routes.replace_my_profile,user={"id":uid},
+                            payload=CoachProfileReplaceIn(profile=initial))
+                        identity={"_conversation_project_scope":scope,"offerDescription":offer}
+                        run(append_exchange,user_id=uid,message="Préparer le sommaire "+tag,
+                            answer="Sommaire initial "+tag,project_changed=True,active_project=identity)
+                        run(append_exchange,user_id=uid,message="Le sommaire me convient.",
+                            answer="Décision enregistrée "+tag,active_project=identity)
+                        run(append_exchange,user_id=uid,message="Je choisis le canal "+tag,
+                            answer="Canal noté "+tag,active_project=identity,memory_candidates=[
+                                {"kind":"decisions","status":"decided","title":"Canal "+tag,
+                                 "content":"Canal "+tag,"evidence":"Je choisis le canal "+tag}])
+                        for n in range(11):
+                            run(append_exchange,user_id=uid,message="Question "+tag+" "+str(n),
+                                answer="Réponse "+tag+" "+str(n),active_project=identity)
+                        user={"id":uid}
+                        current=run(coach.get_my_conversation,current_user=user)["messages"]
+                        self.assertEqual(len(current),20)
+                        self.assertNotIn("Sommaire initial "+tag,[m["content"] for m in current])
+                        all_messages=archive(uid)["messages"]
+                        self.assertEqual(len(all_messages),28)
+                        self.assertIn("Sommaire initial "+tag,[m["content"] for m in all_messages])
+                        self.assertEqual(len({m["id"] for m in all_messages}),28)
+                        first=archive(uid,limit=7)
+                        second=archive(uid,before=first["next_cursor"],limit=50)
+                        self.assertEqual(len(first["messages"])+len(second["messages"]),28)
+                        self.assertFalse({m["id"] for m in first["messages"]}&{m["id"] for m in second["messages"]})
+                        self.assertEqual(len(archive(uid,q="sommaire initial "+tag)["messages"]),1)
+                        self.assertEqual(archive(uid,q="Sommaire initial "+("Bravo","Alpha")[index])["messages"],[])
+                        before=run(profile_routes.get_my_profile,user=user).profile
+                        project=before["alex_business_project"]
+                        view=consolidated_acquis(project,scope,before["alex_conversation_v1"])
+                        self.assertTrue(any("accepted" in x["observed_statuses"] for x in view["items"]))
+                        self.assertTrue(any(x["kind"]=="decisions" for x in view["items"]))
+                        self.assertEqual(consolidated_acquis(project,"different-scope")["items"],[])
+                        # Legacy full snapshot missing the V4 section must preserve it.
+                        after=run(profile_routes.replace_my_profile,user=user,payload=CoachProfileReplaceIn(
+                            profile={"coach_v2":before["coach_v2"],"alex_business_project":{"offerDescription":offer}})).profile
+                        for key in ("alex_conversation_v1","alex_business_project"):
+                            self.assertEqual(after[key],before[key])
+                        data={"kind":"lgd_formaction_v1","universeId":"ci","skill":"draft","content":"Livrable "+tag}
+                        item=save(uid,data)
+                        self.assertEqual(save(uid,data)["id"],item["id"])
+                        drafts.append((item["id"],data))
+                    # Simulate disappearance of local Render files; DB JSON is authoritative.
+                    for file in Path(tmp).iterdir():
+                        file.unlink()
+                    def check_reads():
+                        for idx,uid in enumerate(uids):
+                            own,data=drafts[idx]
+                            other=drafts[1-idx][0]
+                            self.assertEqual(json.loads(run(library.get_raw,item_id=own,current_user={"id":uid}).body),data)
+                            with self.assertRaises(HTTPException) as ctx:
+                                run(library.get_raw,item_id=other,current_user={"id":uid})
+                            self.assertEqual(ctx.exception.status_code,404)
+                            self.assertEqual(len(archive(uid)["messages"]),28)
+                            project=run(profile_routes.get_my_business_project,user={"id":uid})["alex_business_project"]
+                            self.assertEqual(project["offerDescription"],"CI offer "+("Alpha","Bravo")[idx])
+                    check_reads()
+                    before=snapshot()
+                    def access(expect_allowed, reasons=None):
+                        with Session(bind=conn,join_transaction_mode="create_savepoint") as db:
+                            for idx,uid in enumerate(uids):
+                                if expect_allowed:
+                                    self.assertTrue(require_generation_access(db,uid)["allowed"])
+                                else:
+                                    with self.assertRaises(HTTPException) as ctx:
+                                        require_generation_access(db,uid)
+                                    self.assertEqual(ctx.exception.status_code,402)
+                                    self.assertEqual(ctx.exception.detail["code"],reasons[idx])
+                    access(True)
+                    conn.execute(text("UPDATE public.pending_access SET ends_at=(now() AT TIME ZONE 'UTC')-interval '1 hour' WHERE email=:email"),
+                                 {"email":emails[0]})
+                    def plan(uid,value):
+                        with Session(bind=conn,join_transaction_mode="create_savepoint") as db:
+                            set_base_plan(db,user_id=uid,base_plan=value,source="ci_b73_memory")
+                            db.commit()
+                    plan(uids[1],"canceled")
+                    access(False,("TRIAL_EXPIRED","SUBSCRIPTION_INACTIVE"))
+                    check_reads()
+                    self.assertEqual(snapshot(),before)
+                    # Simulated entitlement reactivation, not a provider payment.
+                    for uid in uids:
+                        plan(uid,"pro")
+                    access(True)
+                    check_reads()
+                    self.assertEqual(snapshot(),before)
+            finally:
+                outer.rollback()
+        with engine.connect() as conn:
+            self.assertIsNone(conn.execute(text("SELECT to_regnamespace('lgd_b73_memory_ci')")).scalar_one())
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

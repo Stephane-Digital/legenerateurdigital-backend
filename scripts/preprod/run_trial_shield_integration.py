@@ -878,6 +878,139 @@ class B714CandidateJournalTests(unittest.TestCase):
                 journal.drop_journal(conn)
 
 
+class B73BusinessAssetsTests(unittest.TestCase):
+    def test_asset_integrity_isolation_and_access_expiry(self):
+        import io
+        import json
+        from fastapi import UploadFile
+        from sqlalchemy.orm import Session
+        from routes import business_assets as assets
+        from models.coach_profile_model import CoachProfile
+        from services.ai_generation_access import require_generation_access
+        from services.user_entitlements import set_base_plan
+
+        # Actual route handlers; provider transport replaced with a strict fake.
+        # All SQL writes below (except the ordinary CI account seeds) roll back.
+        class FakeR2:
+            def __init__(self):
+                self.objects={}
+                self.calls=[]
+            def put_object(self, *, Bucket, Key, Body, ContentType):
+                assert Bucket=="ci-only" and Key.startswith("business/")
+                self.calls.append(("put",Key))
+                self.objects[Key]=bytes(Body)
+            def get_object(self, *, Bucket, Key):
+                assert Bucket=="ci-only"
+                self.calls.append(("get",Key))
+                return {"Body":io.BytesIO(self.objects[Key])}
+            def delete_object(self, *, Bucket, Key):
+                assert Bucket=="ci-only"
+                self.calls.append(("delete",Key))
+                self.objects.pop(Key,None)
+
+        emails=("ci-b73-a@example.invalid","ci-b73-b@example.invalid")
+        for email,token,plan in zip(emails,("ci-b73-a","ci-b73-b"),("trial","pro")):
+            seed(email,token,plan)
+            with patch.dict(os.environ,{"LGD_SIO_V2_APPLY_MODE":"off"}):
+                self.assertEqual(submit(token).status_code,200)
+        fake=FakeR2()
+        with engine.connect() as conn:
+            outer=conn.begin()
+            try:
+                self.assertEqual(conn.execute(text("SELECT current_database(),current_user")).one(),
+                                 ("lgd_trial_shield_ci","lgd_test"))
+                uids=[conn.execute(text("SELECT id FROM public.users WHERE email=:email"),
+                                  {"email":email}).scalar_one() for email in emails]
+                a,b=({"id":uid} for uid in uids)
+                conn.execute(text("CREATE SCHEMA lgd_b73_ci"))
+                conn.execute(text("SET LOCAL search_path TO lgd_b73_ci, public"))
+                CoachProfile.__table__.create(bind=conn)
+                profiles=[{"coach_v2":{"context":{"startedAtISO":"2026-12-01T12:00:00Z"}},
+                           "alex_conversation_v1":{"messages":[{"text":"CI conversation "+str(uid)}]},
+                           "alex_business_project":{"business_memory_v4":{"deliverables":{"draft":"CI draft "+str(uid)}}}}
+                          for uid in uids]
+                for uid,profile in zip(uids,profiles):
+                    conn.execute(text("""INSERT INTO coach_profiles(user_id,profile_json,created_at,updated_at)
+                                         VALUES (:uid,:profile,now(),now())"""),
+                                 {"uid":uid,"profile":json.dumps(profile)})
+                with patch.object(assets,"_client",return_value=(fake,"ci-only")), patch.dict(
+                        os.environ,{"LGD_SIO_V2_APPLY_MODE":"off"}):
+                    def call(fn,user,**kwargs):
+                        with Session(bind=conn,join_transaction_mode="create_savepoint",
+                                     expire_on_commit=False) as db:
+                            return fn(db=db,user=user,**kwargs)
+                    def deny(fn,user,code,**kwargs):
+                        count=len(fake.calls)
+                        with self.assertRaises(HTTPException) as ctx:
+                            call(fn,user,**kwargs)
+                        self.assertEqual(ctx.exception.status_code,code)
+                        self.assertEqual(len(fake.calls),count)
+                    def snapshot():
+                        return (
+                            conn.execute(text("SELECT to_jsonb(p) FROM coach_profiles p ORDER BY user_id")).scalars().all(),
+                            conn.execute(text("SELECT to_jsonb(a) FROM business_assets a ORDER BY id")).scalars().all(),
+                            conn.execute(text("SELECT to_jsonb(m) FROM business_document_memory m ORDER BY asset_id")).scalars().all(),
+                            dict(fake.objects))
+                    from uuid import UUID
+                    ids=[]
+                    payloads=[b"Business document A",b"Business document B"]
+                    for user,payload in zip((a,b),payloads):
+                        result=call(assets.upload_asset,user,file=UploadFile(
+                            filename="document.txt",file=io.BytesIO(payload)))
+                        aid=UUID(result["id"])
+                        ids.append(aid)
+                        self.assertEqual(result["state"],"ready")
+                        self.assertEqual(call(assets.download_asset,user,asset_id=aid).body,payload)
+                        extracted=json.loads(call(assets.extract_asset,user,asset_id=aid).body)
+                        self.assertFalse(extracted["memory_hit"])
+                        self.assertEqual(extracted["text"],payload.decode())
+                    before=snapshot()
+                    for user,own,other in ((a,ids[0],ids[1]),(b,ids[1],ids[0])):
+                        self.assertEqual([x["id"] for x in call(assets.list_assets,user)["items"]],[str(own)])
+                        for fn in (assets.download_asset,assets.extract_asset,assets.delete_asset):
+                            deny(fn,user,404,asset_id=other)
+                    self.assertEqual(snapshot(),before)
+                    # Verify the real generation policy before and after the state changes.
+                    with Session(bind=conn,join_transaction_mode="create_savepoint") as db:
+                        for uid in uids:
+                            self.assertTrue(require_generation_access(db,uid)["allowed"])
+                    conn.execute(text("UPDATE public.pending_access SET ends_at=(now() AT TIME ZONE 'UTC')-interval '1 hour' WHERE email=:email"),
+                                 {"email":emails[0]})
+                    with Session(bind=conn,join_transaction_mode="create_savepoint") as db:
+                        set_base_plan(db,user_id=uids[1],base_plan="canceled",source="ci_b73")
+                        db.commit()
+                    with Session(bind=conn,join_transaction_mode="create_savepoint") as db:
+                        for uid,reason in zip(uids,("TRIAL_EXPIRED","SUBSCRIPTION_INACTIVE")):
+                            with self.assertRaises(HTTPException) as ctx:
+                                require_generation_access(db,uid)
+                            self.assertEqual(ctx.exception.status_code,402)
+                            self.assertEqual(ctx.exception.detail["code"],reason)
+                    for user,aid,payload in zip((a,b),ids,payloads):
+                        response=call(assets.download_asset,user,asset_id=aid)
+                        self.assertEqual(response.body,payload)
+                        self.assertEqual(response.headers["cache-control"],"private, no-store")
+                        extracted=json.loads(call(assets.extract_asset,user,asset_id=aid).body)
+                        self.assertTrue(extracted["memory_hit"])
+                        self.assertEqual(extracted["text"],payload.decode())
+                    self.assertEqual(snapshot(),before)
+                    # Fail closed on corrupted object; do not mutate saved metadata.
+                    key=assets.asset_key(uids[0],ids[0])
+                    fake.objects[key]=b"corrupt"
+                    with self.assertRaises(HTTPException) as ctx:
+                        call(assets.download_asset,a,asset_id=ids[0])
+                    self.assertEqual(ctx.exception.status_code,503)
+                    fake.objects[key]=payloads[0]
+                    self.assertEqual(snapshot(),before)
+                    # Explicit owner deletion is distinct from subscription expiry.
+                    self.assertTrue(call(assets.delete_asset,b,asset_id=ids[1])["ok"])
+                    self.assertEqual(call(assets.download_asset,a,asset_id=ids[0]).body,payloads[0])
+                    self.assertEqual(conn.execute(text("SELECT count(*) FROM business_document_memory")).scalar_one(),1)
+            finally:
+                outer.rollback()
+        with engine.connect() as conn:
+            self.assertIsNone(conn.execute(text("SELECT to_regnamespace('lgd_b73_ci')")).scalar_one())
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

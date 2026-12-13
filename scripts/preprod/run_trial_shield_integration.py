@@ -1268,6 +1268,45 @@ class B73C2StorageIntegrationTests(unittest.TestCase):
         self.assertGreater(provider.clients,10)
 
 
+class B73C2HostedSchemaTests(unittest.TestCase):
+    def test_additive_schema_replay_and_core_manifest(self):
+        import preprod_business_schema as business_schema
+        from preprod_schema import SchemaRejected, verify_schema
+        target=("lgd_trial_shield_ci","lgd_test")
+        raw=engine.raw_connection()
+        conn=raw.driver_connection
+        installed=False
+        try:
+            with self.assertRaises(SchemaRejected):
+                business_schema.install(conn,("production","postgres"))
+            self.assertEqual(business_schema.install(conn,target),"installed")
+            installed=True
+            self.assertEqual(business_schema.install(conn,target),"verified")
+            business_schema.verify(conn,target)
+            conn.rollback()
+            # Refuse unexpected columns, without repairing or replacing anything.
+            with conn.cursor() as cur:
+                cur.execute("ALTER TABLE lgd_preprod_business.business_assets ADD COLUMN unexpected TEXT")
+            with self.assertRaises(SchemaRejected):
+                business_schema.verify(conn,target)
+            conn.rollback()
+            business_schema.verify(conn,target)
+            conn.rollback()
+            verify_schema(conn,target)
+            conn.rollback()
+        finally:
+            conn.rollback()
+            if installed:
+                with conn.cursor() as cur:
+                    cur.execute("DROP TABLE lgd_preprod_business.business_document_memory")
+                    cur.execute("DROP TABLE lgd_preprod_business.business_assets")
+                    cur.execute("DROP TABLE lgd_preprod_business.coach_profiles")
+                    cur.execute("DROP TABLE lgd_preprod_business.schema_manifest")
+                    cur.execute("DROP SCHEMA lgd_preprod_business")
+                conn.commit()
+            raw.close()
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

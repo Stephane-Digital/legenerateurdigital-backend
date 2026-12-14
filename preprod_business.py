@@ -233,12 +233,6 @@ def create_app():
         init=os.getenv("LGD_PREPROD_BUSINESS_SCHEMA_INIT","off")
         if init not in ("off","apply-v1"):
             raise boot.PreprodRejected("Invalid TEST Business schema mode")
-        if init=="apply-v1":
-            if config is not None or any(os.getenv("LGD_PREPROD_"+k,"off")!="off" for k in ("B2","B3","B4","B5","B6")):
-                raise boot.PreprodRejected("TEST Business schema requires exclusive maintenance")
-            hosted_schema(runtime.db,apply=True)
-        if config is not None:
-            hosted_schema(runtime.db)
         from preprod_alex_schema import hosted as alex_schema
         alex_mode=os.getenv("LGD_PREPROD_ALEX_MODE","off")
         alex_init=os.getenv("LGD_PREPROD_ALEX_SCHEMA_INIT","off")
@@ -249,9 +243,17 @@ def create_app():
                 raise boot.PreprodRejected("TEST Alex schema requires exclusive maintenance")
             alex_schema(runtime.db,apply=True)
         if alex_mode=="read-v1":
+            if init!="off":
+                raise boot.PreprodRejected("Conflicting TEST schema maintenance")
             if any(os.getenv("LGD_PREPROD_"+k,"off")!="off" for k in ("B2","B3","B4","B5","B6","B73C3D")):
                 raise boot.PreprodRejected("Conflicting TEST Alex diagnostics")
             alex_schema(runtime.db)
+        if init=="apply-v1":
+            if config is not None or any(os.getenv("LGD_PREPROD_"+k,"off")!="off" for k in ("B2","B3","B4","B5","B6")):
+                raise boot.PreprodRejected("TEST Business schema requires exclusive maintenance")
+            hosted_schema(runtime.db,apply=True)
+        if config is not None:
+            hosted_schema(runtime.db)
         storage=TestStorage(config) if config is not None else None
         from preprod_b73c3d import enabled as diagnostic_enabled
         diagnostic=diagnostic_enabled(os.environ,storage)

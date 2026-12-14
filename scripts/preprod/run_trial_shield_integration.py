@@ -1493,6 +1493,146 @@ class B73C2HostedSchemaTests(unittest.TestCase):
             raw.close()
 
 
+
+class B73D4AlexMemoryTests(unittest.TestCase):
+    def test_isolation_concurrency_lifecycle_and_read_only(self):
+        import json
+        from uuid import uuid4
+        from fastapi.testclient import TestClient
+        import preprod_business as runtime
+        import preprod_business_schema as bs
+        import preprod_alex_schema as alex_schema
+        from preprod_alex_core import Refused, revision
+        from preprod_alex_memory import archive_persisted, append_acquisition
+        from services.auth_service import create_access_token
+        from services.ai_quota_service import _default_limit_for_plan
+
+        target=("lgd_trial_shield_ci","lgd_test")
+        identities=[]
+        business_installed=alex_installed=False
+        raw=engine.raw_connection()
+        try:
+            self.assertEqual(bs.install(raw.driver_connection,target),"installed")
+            business_installed=True
+            with self.assertRaises(SchemaRejected):
+                alex_schema.install(raw.driver_connection,("production","postgres"))
+            self.assertEqual(alex_schema.install(raw.driver_connection,target),"installed")
+            alex_installed=True
+            self.assertEqual(alex_schema.install(raw.driver_connection,target),"verified")
+        finally:
+            raw.close()
+        try:
+            run=uuid4().hex
+            with engine.begin() as conn:
+                for i,plan in enumerate(("azur","pro")):
+                    email="lgd-r2-"+uuid4().hex+"@example.invalid"
+                    uid=conn.execute(text("INSERT INTO public.users(email,full_name,is_admin,is_active) VALUES (:email,'D4 CI',FALSE,TRUE) RETURNING id"),dict(email=email)).scalar_one()
+                    user=dict(id=uid,email=email,is_active=True,is_admin=False)
+                    identities.append(user)
+                    conn.execute(text("INSERT INTO public.user_plan_state(user_id,base_plan,source) VALUES (:uid,:plan,:source)"),dict(uid=uid,plan=plan,source="d4-ci:"+run))
+                    conn.execute(text("INSERT INTO public.ia_quota(user_id,feature,plan,tokens_used,credits,reset_at) VALUES (:uid,'global',:plan,0,:credits,now()+interval '30 days')"),dict(uid=uid,plan=plan,credits=_default_limit_for_plan(plan)))
+                    scope="project-"+str(i)
+                    profile={"coach_v2":{"context":{"startedAtISO":scope}},
+                        "alex_business_project":{"business_memory_v4":{"revision":0,"deliverables":{"existing":{"scope":scope,"text":"owner-"+str(i)}}}},
+                        "alex_conversation_v1":{"messages":[{"id":"message-"+str(j),"role":"user","content":"owner-"+str(i)+"-"+str(j),"created_at":"2026-12-14T00:00:00Z"} for j in range(20)]}}
+                    payload=json.dumps(profile)
+                    conn.execute(text("INSERT INTO lgd_preprod_business.coach_profiles(user_id,profile_json,created_at,updated_at) VALUES (:uid,:p,now(),now())"),dict(uid=uid,p=payload))
+                    self.assertEqual(archive_persisted(conn,user,revision(payload)),20)
+                    self.assertEqual(archive_persisted(conn,user,revision(payload)),20)
+                    if i==0:
+                        conn.execute(text("INSERT INTO public.pending_access(email,full_name,status,access_type,plan,starts_at,ends_at,source_event) VALUES (:email,'D4 CI','trial_active','trial','azur',timezone('UTC',now())-interval '1 minute',timezone('UTC',now())+interval '7 days',:source)"),dict(email=email,source="d4-ci:"+run))
+            a,b=identities
+            headers=[{"X-LGD-Preprod-Key":"test-key","Authorization":"Bearer "+create_access_token({"sub":str(u["id"]),"user_id":u["id"],"email":u["email"]})} for u in identities]
+            def app():
+                return runtime.build_api("test-key",lambda:None,memory_engine=engine)
+            with patch.dict(os.environ,{"LGD_PREPROD_RUNTIME":"business-v1","LGD_SIO_V2_APPLY_MODE":"off","LGD_PREPROD_B5":"off","LGD_PREPROD_B6":"off"}):
+                with TestClient(runtime.build_api("test-key",lambda:None)) as off:
+                    self.assertEqual(off.get("/coach/memory-v4",headers=headers[0]).status_code,404)
+                with TestClient(app()) as client:
+                    path="/coach/memory-v4"
+                    arc="/coach/conversation/archive"
+                    self.assertEqual(client.get(path).status_code,401)
+                    self.assertEqual(client.get(path,headers={"X-LGD-Preprod-Key":"test-key"}).status_code,401)
+                    self.assertEqual(client.post(path,headers=headers[0],json={}).status_code,405)
+                    self.assertEqual(client.get(path+"?user_id="+str(b["id"]),headers=headers[0]).status_code,400)
+                    snapshots=[]
+                    for i,user in enumerate(identities):
+                        res=client.get(path,headers=headers[i])
+                        self.assertEqual(res.status_code,200)
+                        self.assertEqual(res.headers["cache-control"],"private, no-store")
+                        snap=res.json()
+                        self.assertEqual(snap["user_id"],user["id"])
+                        self.assertEqual(snap["memory"]["deliverables"]["existing"]["text"],"owner-"+str(i))
+                        page=client.get(arc,headers=headers[i]).json()
+                        self.assertEqual(len(page["items"]),15)
+                        self.assertTrue(all(x["content"].startswith("owner-"+str(i)+"-") for x in page["items"]))
+                        rest=client.get(arc+"/before/"+page["next_before"],headers=headers[i]).json()
+                        self.assertEqual(len(rest["items"]),5)
+                        self.assertIsNone(rest["next_before"])
+                        snapshots.append(snap)
+                    gate=Barrier(2)
+                    def writer(name):
+                        gate.wait(timeout=10)
+                        try:
+                            with engine.begin() as conn:
+                                append_acquisition(conn,a,snapshots[0]["revision"],"project-0","deliverables",name,{"scope":"project-0","text":name})
+                            return "saved"
+                        except Refused:
+                            return "refused"
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        outcomes=list(pool.map(writer,["first","second"]))
+                    self.assertCountEqual(outcomes,["saved","refused"])
+                    saved=client.get(path,headers=headers[0]).json()
+                    self.assertEqual(saved["memory"]["revision"],1)
+                    self.assertEqual(len(saved["memory"]["deliverables"]),2)
+                    self.assertEqual(client.get(path,headers=headers[1]).json(),snapshots[1])
+                    before_archive=client.get(arc,headers=headers[0]).json()
+                    self.assertGreater(client.get("/ai-quota/status",headers=headers[0]).json()["available"],0)
+                    with engine.begin() as conn:
+                        conn.execute(text("UPDATE public.pending_access SET ends_at=timezone('UTC',now())-interval '1 second' WHERE email=:email"),dict(email=a["email"]))
+                    expired=client.get("/ai-quota/status",headers=headers[0]).json()
+                    self.assertEqual(expired["access_reason"],"trial_expired")
+                    self.assertEqual(expired["available"],0)
+                    self.assertEqual(client.get(path,headers=headers[0]).json(),saved)
+                    self.assertEqual(client.get(arc,headers=headers[0]).json(),before_archive)
+                    with engine.begin() as conn:
+                        conn.execute(text("UPDATE public.user_plan_state SET base_plan='pro' WHERE user_id=:uid"),dict(uid=a["id"]))
+                        conn.execute(text("UPDATE public.ia_quota SET plan='pro',credits=:credits WHERE user_id=:uid"),dict(uid=a["id"],credits=_default_limit_for_plan("pro")))
+                    self.assertGreater(client.get("/ai-quota/status",headers=headers[0]).json()["available"],0)
+                with TestClient(app()) as fresh:
+                    self.assertEqual(fresh.get(path,headers=headers[0]).json(),saved)
+                    self.assertEqual(fresh.get(arc,headers=headers[0]).json(),before_archive)
+                    self.assertEqual(fresh.get(path,headers=headers[1]).json(),snapshots[1])
+                # Invalid stored JSON must fail closed, not be replaced by an empty object.
+                with engine.begin() as conn:
+                    conn.execute(text("UPDATE lgd_preprod_business.coach_profiles SET profile_json='{' WHERE user_id=:uid"),dict(uid=b["id"]))
+                with TestClient(app()) as fresh:
+                    self.assertEqual(fresh.get(path,headers=headers[1]).status_code,409)
+                with engine.connect() as conn:
+                    self.assertEqual(conn.execute(text("SELECT profile_json FROM lgd_preprod_business.coach_profiles WHERE user_id=:uid"),dict(uid=b["id"])).scalar_one(),"{")
+        finally:
+            # Only disposable CI, after the script's exact target check and schema manifests.
+            with engine.begin() as conn:
+                for user in identities:
+                    params=dict(uid=user["id"],email=user["email"])
+                    if alex_installed:
+                        conn.execute(text("DELETE FROM lgd_preprod_alex.conversation_archive WHERE user_id=:uid"),params)
+                    conn.execute(text("DELETE FROM public.pending_access WHERE email=:email"),params)
+                    conn.execute(text("DELETE FROM public.ia_quota WHERE user_id=:uid"),params)
+                    conn.execute(text("DELETE FROM public.user_plan_state WHERE user_id=:uid"),params)
+                    conn.execute(text("DELETE FROM public.users WHERE id=:uid AND email=:email"),params)
+                if alex_installed:
+                    conn.execute(text("DROP TABLE lgd_preprod_alex.conversation_archive"))
+                    conn.execute(text("DROP TABLE lgd_preprod_alex.schema_manifest"))
+                    conn.execute(text("DROP SCHEMA lgd_preprod_alex"))
+                if business_installed:
+                    conn.execute(text("DROP TABLE lgd_preprod_business.business_document_memory"))
+                    conn.execute(text("DROP TABLE lgd_preprod_business.business_assets"))
+                    conn.execute(text("DROP TABLE lgd_preprod_business.coach_profiles"))
+                    conn.execute(text("DROP TABLE lgd_preprod_business.schema_manifest"))
+                    conn.execute(text("DROP SCHEMA lgd_preprod_business"))
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

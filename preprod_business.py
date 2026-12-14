@@ -126,7 +126,7 @@ def _database_guard():
     engine.dispose()
 
 
-def build_api(access_key, health_check, storage=None, storage_engine=None):
+def build_api(access_key, health_check, storage=None, storage_engine=None, memory_engine=None):
     # Called only by validated Render startup or disposable CI.
     from routes import auth,auth_activation,ai_quota,admin_trial_shield
     from services.auth_service import get_current_user as bearer_user
@@ -154,6 +154,10 @@ def build_api(access_key, health_check, storage=None, storage_engine=None):
             from database import engine as storage_engine
         install(app,storage,storage_engine)
 
+    if memory_engine is not None:
+        from preprod_alex_memory import install as install_memory
+        install_memory(app,memory_engine)
+
     # Avoid legacy display fallback and automatic quota allocation during GET.
     @app.get("/ai-quota/")
     @app.get("/ai-quota/global")
@@ -171,6 +175,8 @@ def build_api(access_key, health_check, storage=None, storage_engine=None):
 
         if storage is not None:
             result.update(external_services="r2_test_only",business_storage="ready")
+        if memory_engine is not None:
+            result["alex_memory"]="read_only"
         if os.getenv("LGD_PREPROD_B5")=="live-rollback-v1":
             result["external_services"]="turnstile_test_only"
             result["b5"]="ready"
@@ -233,19 +239,37 @@ def create_app():
             hosted_schema(runtime.db,apply=True)
         if config is not None:
             hosted_schema(runtime.db)
+        from preprod_alex_schema import hosted as alex_schema
+        alex_mode=os.getenv("LGD_PREPROD_ALEX_MODE","off")
+        alex_init=os.getenv("LGD_PREPROD_ALEX_SCHEMA_INIT","off")
+        if alex_mode not in ("off","read-v1") or alex_init not in ("off","apply-v1"):
+            raise boot.PreprodRejected("Invalid TEST Alex mode")
+        if alex_init=="apply-v1":
+            if alex_mode!="off" or config is not None or init!="off" or any(os.getenv("LGD_PREPROD_"+k,"off")!="off" for k in ("B2","B3","B4","B5","B6","B73C3D")):
+                raise boot.PreprodRejected("TEST Alex schema requires exclusive maintenance")
+            alex_schema(runtime.db,apply=True)
+        if alex_mode=="read-v1":
+            if any(os.getenv("LGD_PREPROD_"+k,"off")!="off" for k in ("B2","B3","B4","B5","B6","B73C3D")):
+                raise boot.PreprodRejected("Conflicting TEST Alex diagnostics")
+            alex_schema(runtime.db)
         storage=TestStorage(config) if config is not None else None
         from preprod_b73c3d import enabled as diagnostic_enabled
         diagnostic=diagnostic_enabled(os.environ,storage)
+        if diagnostic and (alex_mode!="off" or alex_init!="off"):
+            raise boot.PreprodRejected("Conflicting TEST Alex diagnostic")
         def health_check():
             verify_installed(runtime.db)
             if storage is not None:
                 hosted_schema(runtime.db)
+            if alex_mode=="read-v1":
+                alex_schema(runtime.db)
         configure_runtime(runtime)
         sys.addaudithook(reject_python_egress)
         _database_guard()
         from services.trial_email_service import _load_lists
         _load_lists()
-        app=build_api(runtime.keys[0],health_check,storage=storage)
+        from database import engine
+        app=build_api(runtime.keys[0],health_check,storage=storage,memory_engine=engine if alex_mode=="read-v1" else None)
         if diagnostic:
             from database import engine
             from preprod_b73c3d import install

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from config.settings import settings
 from services.ai_quota_service import sync_plan_quotas
+from services.lgd_billing_shield import ingress_decision
 from services.user_entitlements import clear_plan_override
 from services.pending_access_service import (
     mark_pending_access_active,
@@ -638,6 +639,12 @@ async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
             if not hmac.compare_digest(signature, expected):
                 raise HTTPException(status_code=401, detail="Invalid signature")
 
+        shield = ingress_decision(event, payload)
+        if shield is not None:
+            if shield.status == "ignored":
+                return {"status": "ignored", "reason": shield.reason}
+            raise HTTPException(status_code=409, detail="Commercial event requires verified reconciliation")
+
         inferred_event = _infer_event_from_payload(payload, event)
         extracted_email = _extract_email(payload)
 
@@ -672,6 +679,12 @@ async def systemeio_webhook(request: Request, db: Session = Depends(get_db)):
 @router.post("/test")
 async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depends(get_db)):
     try:
+        shield = ingress_decision(data.event, data.payload)
+        if shield is not None:
+            if shield.status == "ignored":
+                return {"status": "ignored", "reason": shield.reason}
+            raise HTTPException(status_code=409, detail="Commercial event requires verified reconciliation")
+
         inferred_event = _infer_event_from_payload(data.payload, data.event)
         extracted_email = _extract_email(data.payload)
         _log_systemeio_payload(

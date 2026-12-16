@@ -68,3 +68,27 @@ class ShieldTests(unittest.TestCase):
             with patch.dict(os.environ, {'LGD_BILLING_SHIELD_MODE': mode}):
                 d = ingress_decision('SALE_NEW', sale())
                 self.assertEqual(d.status if d else None, expected)
+
+    def test_historical_optin_shape(self):
+        p = {'type': 'contact.optin.completed', 'data': {'funnel_step': {'id': 23758836}}}
+        d = classify('CONTACT.OPTIN.COMPLETED', p)
+        self.assertEqual((d.status, d.reason), ('review', 'lgd_trial_source_recognized_auth_required'))
+        self.assertEqual(classify('CONTACT.OPTIN.COMPLETED', p), d)
+
+    def test_historical_optin_invalid_ids(self):
+        for value in ('23758836', True, None, 0):
+            p = {'type': 'contact.optin.completed', 'data': {'funnel_step': {'id': value}}}
+            self.assertEqual(classify('', p).reason, 'ambiguous_scope')
+
+    def test_historical_optin_foreign(self):
+        p = {'type': 'contact.optin.completed', 'data': {'funnel_step': {'id': 900003}}}
+        self.assertEqual(classify('', p).status, 'ignored')
+
+    def test_historical_optin_conflict(self):
+        p = {'type': 'contact.optin.completed', 'funnelStepId': 900003,
+             'data': {'funnel_step': {'id': 23758836}}}
+        self.assertEqual(classify('', p).reason, 'ambiguous_scope')
+
+    def test_historical_optin_mixed(self):
+        p = {'type': 'contact.optin.completed', 'data': {'funnel_step': {'id': 23758836}, 'items': []}}
+        self.assertEqual(classify('', p).reason, 'mixed_trial_commercial')

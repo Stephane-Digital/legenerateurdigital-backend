@@ -63,6 +63,13 @@ def classify(event, payload):
             return Decision('review', 'mixed_trial_commercial')
         if step is not None and step != TRIAL_STEP:
             return Decision('ignored', 'foreign_trial_step')
+        # PostgreSQL historical Opt-In shape: source recognition is not authentication.
+        if (step == TRIAL_STEP
+                and payload.get('type') == 'contact.optin.completed'
+                and isinstance(data.get('funnel_step'), dict)
+                and type(data['funnel_step'].get('id')) is int
+                and data['funnel_step']['id'] == TRIAL_STEP):
+            return Decision('review', 'lgd_trial_source_recognized_auth_required')
         return Decision('review', 'trial_source_unverified')
     if plan is not None and plan not in CATALOG:
         if step == SALE_STEP:

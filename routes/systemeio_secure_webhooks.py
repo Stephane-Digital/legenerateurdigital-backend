@@ -1,4 +1,6 @@
 """A.9.3 A — native signed ingress, deliberately no entitlement side effects."""
+import os
+from services.lgd_billing_bridge import capture_candidate
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
@@ -17,8 +19,12 @@ async def receive(kind: str, request: Request, response: Response, db: Session =
             if len(raw) + len(part) > MAX_BODY:
                 raise HTTPException(413, detail="Notification trop volumineuse.")
             raw.extend(part)
-        body, message_id, digest = authenticate(kind, bytes(raw), request.headers)
-        event = parse_event(kind, body, digest)
+        mode = os.getenv("LGD_BILLING_BRIDGE_MODE", "off")
+        if mode == "off":
+            body, message_id, digest = authenticate(kind, bytes(raw), request.headers)
+            event = parse_event(kind, body, digest)
+        else:
+            event, message_id, digest = capture_candidate(kind, bytes(raw), request.headers)
         if event is None:
             return {"status": "ignored", "mode": "capture"}
         result = record_event(db, event, message_id, digest)

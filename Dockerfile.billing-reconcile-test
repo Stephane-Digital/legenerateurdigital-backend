@@ -1,0 +1,9 @@
+# Separate one-shot tool; never the B9.2 capture runtime or LGD business app.
+FROM python:3.11-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN pip install --no-cache-dir psycopg2-binary==2.9.9 && useradd --system --uid 10001 --no-create-home lgd
+COPY billing_cert_test/__init__.py billing_cert_test/config.py /app/billing_cert_test/
+COPY billing_cert_reconcile/__init__.py billing_cert_reconcile/stripe_reader.py billing_cert_reconcile/reader.py billing_cert_reconcile/__main__.py /app/billing_cert_reconcile/
+USER 10001
+ENTRYPOINT ["python","-m","billing_cert_reconcile"]

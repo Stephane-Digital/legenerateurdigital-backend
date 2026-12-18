@@ -1,6 +1,7 @@
 """Explicit TEST configuration. No fallback to the LGD business runtime."""
 from dataclasses import dataclass, field
 import os
+import ipaddress
 import re
 from types import MappingProxyType
 from urllib.parse import urlsplit, unquote
@@ -46,6 +47,19 @@ B9_KEYS = frozenset({
 ID_MAX = 2**63 - 1
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 SECRET_RE = re.compile(r"[A-Za-z0-9_-]{48,256}\Z")
+
+
+def ci_server_address(value):
+    """Docker published ports reach a private bridge IP, not server loopback.
+    The client host is still pinned to 127.0.0.1 in load_config; never allow a
+    public address or a non-IPv4 server in this disposable CI profile.
+    """
+    try:
+        addr = ipaddress.IPv4Address(value)
+        return addr.is_loopback or any(addr in ipaddress.IPv4Network(net) for net in
+                                       ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+    except (ValueError, TypeError):
+        return False
 
 
 class Rejected(RuntimeError):

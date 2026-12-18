@@ -51,12 +51,14 @@ The database password must be >=24 characters, percent-encoded as needed, and
 URL must contain no query/fragment. Port defaults to 5432. The runtime requires
 TLS verify-full and system CA bundle, then verifies database, session role,
 server version, TLS, role flags, permissions, relation inventory and schema
-manifest on every connection. Verify Render's actual private DNS/certificate
+manifest on every connection. It also rejects unexpected user triggers or rewriting rules. Verify Render's actual private DNS/certificate
 compatibility in B.9.3; if unsupported, stop rather than weakening verification.
 No PG*, generic DATABASE_URL, LGD business/provider secrets, or unknown LGD_B9
 variables are accepted. CI flag is not an environment bypass: the deployed
 factory cannot call the CI configuration path. CI selects loopback and separate
-database/role explicitly, only in the integration harness outside the image.
+database/role explicitly, only in the integration harness outside the image. A
+locally published Docker PostgreSQL service can report its private bridge IP;
+client host remains 127.0.0.1 and public server IPs are refused.
 
 Additional variables required only for capture:
 
@@ -138,12 +140,15 @@ Unit tests include actual signed HTTP requests through FastAPI TestClient with
 a memory journal, configuration rejection and dedup/amount/scope policies.
 These cannot substitute for real PostgreSQL or provider logs.
 
-Full B.9.2 certification: manual-only workflow `.github/workflows/sb3-b9-2-capture.yml`
+Prepared CI recipe: manual-only workflow `.github/workflows/sb3-b9-2-capture.yml`
 pinned to the new TEST branch. Uses fresh PG18 container, fixed synthetic
 credentials, separate append-only role, real HTTP + concurrency, dedup and
 rollback, forbidden writes, built Docker image and no-network import check.
 No provider credentials, deployment, scheduled execution or write permissions.
-Do not trigger until GO TEST. For local Docker replicate disposable service and
+GitHub requires a workflow_dispatch file on the default branch before it can
+be dispatched. This new recipe deliberately exists only on the TEST branch;
+DO NOT merge it into the default branch just to run certification. Preferred
+GO TEST is local Docker with the disposable service. Replicate that service and
 run integration script with APP_ENV=test and LGD_B9_CI_DISPOSABLE=1; do not reuse
 a PostgreSQL running on port 5432. Cleanup only the disposable container.
 Repeat the full previously certified B.8.2 suite on the new exact commit as a

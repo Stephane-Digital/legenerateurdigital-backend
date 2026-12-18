@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from billing_cert_test.app import build_app, create_app, PREFIX
 from billing_cert_test.config import (load_config, Rejected, EVENTS, BRANCH,
-                                      DB, ROLE, CI_DB, CI_ROLE)
+                                      DB, ROLE, CI_DB, CI_ROLE, ci_server_address)
 from billing_cert_test.intake import MAX_BODY, normalize, Reject
 from billing_cert_test.journal import decide, assert_identity
 
@@ -137,6 +137,14 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(Rejected):
                     load_config(dict(fixture_env(), **change))
 
+    def test_ci_private_bridge_only(self):
+        for addr in ("127.0.0.1", "172.17.0.2", "10.1.2.3", "192.168.1.4"):
+            self.assertTrue(ci_server_address(addr))
+        for addr in ("8.8.8.8", "169.254.1.1", "100.64.0.1", "::1", None, "malformed"):
+            self.assertFalse(ci_server_address(addr))
+        with self.assertRaises(Rejected):
+            load_config(dict(fixture_env(ci=True), LGD_B9_DB_HOST="172.17.0.2"), ci=True)
+
     def test_ci_not_deployable(self):
         ci = fixture_env(ci=True)
         self.assertTrue(load_config(ci, ci=True).ci)
@@ -150,14 +158,15 @@ class ConfigTests(unittest.TestCase):
 
 
 class DatabaseGuardTests(unittest.TestCase):
-    def check(self, identity=None, flags=None, relations=None, grants=None, manifest=None):
+    def check(self, identity=None, flags=None, relations=None, grants=None, manifest=None, executable=None):
         cfg = load_config(fixture_env())
         conn = MagicMock()
         cur = conn.cursor.return_value.__enter__.return_value
         cur.fetchone.side_effect = [
             identity if identity is not None else (DB, ROLE, ROLE, 180001, "10.0.0.4", 5432, True),
             flags if flags is not None else (False,) * 8,
-            grants if grants is not None else (False, False, True, False, True, True, False)]
+            grants if grants is not None else (False, False, True, False, True, True, False),
+            executable if executable is not None else (False,)]
         cur.fetchall.side_effect = [
             relations if relations is not None else [("lgd_b9_capture", "manifest", "r"),
                                                        ("lgd_b9_capture", "receipts", "r")],
@@ -166,7 +175,7 @@ class DatabaseGuardTests(unittest.TestCase):
         return cur
 
     def test_exact_identity_inventory_and_privileges(self):
-        self.assertEqual(self.check().execute.call_count, 5)
+        self.assertEqual(self.check().execute.call_count, 6)
 
     def test_refuse_wrong_database_role_version_tls_and_schema(self):
         for kwargs in (
@@ -179,6 +188,7 @@ class DatabaseGuardTests(unittest.TestCase):
             {"relations": [("public", "users", "r")]},
             {"grants": (False, False, True, False, True, True, True)},
             {"manifest": [("old",)]},
+            {"executable": (True,)},
         ):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(Rejected):

@@ -1,6 +1,6 @@
 """Append-only TEST receipts. No LGD user, entitlement, or quota access."""
 from dataclasses import asdict
-from .config import Config, DB, ROLE, CI_DB, CI_ROLE, Rejected
+from .config import Config, DB, ROLE, CI_DB, CI_ROLE, Rejected, ci_server_address
 from .intake import Receipt, Reject
 
 SCHEMA = "lgd_b9_capture"
@@ -75,7 +75,7 @@ def assert_identity(conn, cfg: Config):
         db, role, session, version, host, port, tls = cur.fetchone()
         if ((db, role, session) != (expected[0], expected[1], expected[1])
                 or not 180000 <= version < 190000 or port != 5432
-                or (cfg.ci and host != "127.0.0.1")
+                or (cfg.ci and not ci_server_address(host))
                 or (not cfg.ci and not tls)):
             raise Rejected("Billing certification TEST database identity rejected.")
         cur.execute("""
@@ -115,6 +115,21 @@ def assert_identity(conn, cfg: Config):
         """)
         if cur.fetchone() != (False, False, True, False, True, True, False):
             raise Rejected("Billing certification TEST journal privileges rejected.")
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_trigger t
+                JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+                JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname='lgd_b9_capture' AND NOT t.tgisinternal
+            ) OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_rewrite r
+                JOIN pg_catalog.pg_class c ON c.oid=r.ev_class
+                JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname='lgd_b9_capture'
+            )
+        """)
+        if cur.fetchone() != (False,):
+            raise Rejected("Billing certification TEST unexpected schema executable.")
         cur.execute("SELECT version FROM lgd_b9_capture.manifest")
         if cur.fetchall() != [(VERSION,)]:
             raise Rejected("Billing certification TEST schema version rejected.")

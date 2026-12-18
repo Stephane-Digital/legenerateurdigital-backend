@@ -17,7 +17,7 @@ import psycopg2
 from fastapi.testclient import TestClient
 
 from billing_cert_test.app import build_app, PREFIX
-from billing_cert_test.config import CI_DB, CI_ROLE, load_config
+from billing_cert_test.config import CI_DB, CI_ROLE, load_config, ci_server_address
 from billing_cert_test.intake import authenticate, parse, Reject
 from billing_cert_test.journal import Journal, open_connection, assert_identity
 from test_billing_cert_test import fixture_env, body, signed, PASSWORD
@@ -39,8 +39,8 @@ def provision():
             cur.execute("SELECT current_database(),current_user,session_user,"
                         "current_setting('server_version_num')::integer,host(inet_server_addr()),inet_server_port()")
             db, role, session, version, host, port = cur.fetchone()
-            if (db, role, session, host, port) != (CI_DB, ADMIN, ADMIN, "127.0.0.1", 5432) \
-                    or not 180000 <= version < 190000:
+            if (db, role, session, port) != (CI_DB, ADMIN, ADMIN, 5432) \
+                    or not 180000 <= version < 190000 or not ci_server_address(host):
                 raise RuntimeError("Wrong disposable PostgreSQL identity.")
             cur.execute("""SELECT count(*) FROM pg_catalog.pg_class c
                 JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace

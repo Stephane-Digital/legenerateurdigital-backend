@@ -1633,6 +1633,59 @@ class B73D4AlexMemoryTests(unittest.TestCase):
                     conn.execute(text("DROP SCHEMA lgd_preprod_business"))
 
 
+
+class BillingBridgeEndToEndTests(unittest.TestCase):
+    setUp=BillingPostgresTests.setUp
+    account=BillingPostgresTests.account
+    usage=BillingPostgresTests.usage
+    def test_b8_signed_http_to_verified_cycle(self):
+        import json
+        import hashlib
+        import hmac
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routes.systemeio_secure_webhooks import router
+        from scripts.preprod.commercial_cycle import run_verified_cycle
+        from services.systemeio_signed_event_service import EVENTS
+        uid=self.account("pro")
+        price={"id":3309684,"type":"subscription","amount":6700,"currency":"EUR",
+               "recurringOptions":{"trialPeriod":0,"interval":"month","intervalCount":1,"limitOfPayments":None}}
+        customer={"id":self.facts["customer_id"],"email":self.email.lower()}
+        sale={"customer":customer,"funnelStep":{"id":22927242},"order":{"id":self.facts["order_id"]},
+              "orderItem":{"id":self.facts["order_item_id"]},"pricePlan":price}
+        pid=self.baseid+99
+        payment={"customer":customer,"subscriptionId":self.subid,
+                 "items":[{"orderId":self.facts["order_id"],"orderItemId":self.facts["order_item_id"],"pricePlan":price}],
+                 "payment":{"id":pid,"amount":{"total":6700,"currency":"EUR"},"paidAt":self.start.isoformat()}}
+        env={"LGD_BILLING_BRIDGE_MODE":"capture-v1","LGD_SIO_V2_MODE":"capture",
+             "LGD_SIO_V2_PLAN_IDS":'{"3309682":"essentiel","3309684":"pro","3309687":"ultime"}',
+             "LGD_SIO_V2_SALE_STEP_ID":"22927242",
+             **{"LGD_SIO_V2_SECRET_"+k.upper():str(i)*40 for i,k in enumerate(EVENTS,1)}}
+        app=FastAPI()
+        app.include_router(router)
+        before=self.usage(uid)
+        with patch.dict(os.environ,env), TestClient(app) as client:
+            def send(kind,body,valid=True):
+                canonical=json.dumps(body,ensure_ascii=True,separators=(",",":")).replace("/",chr(92)+"/")
+                sig=hmac.new(env["LGD_SIO_V2_SECRET_"+kind.upper()].encode(),canonical.encode(),hashlib.sha256).hexdigest()
+                return client.post("/webhooks/systemeio/v2/"+kind,json=body,headers={
+                    "x-webhook-signature":sig if valid else "0"*64,"x-webhook-event":EVENTS[kind],
+                    "x-webhook-schema-version":"1","x-webhook-message-id":"b8-"+kind+"-"+str(pid)})
+            self.assertEqual(send("payment",payment,False).status_code,401)
+            self.assertEqual(send("sale",sale).json()["status"],"captured")
+            self.assertEqual(send("payment",payment).json()["status"],"captured")
+            self.assertEqual(send("payment",payment).json()["status"],"duplicate")
+            self.assertEqual(self.usage(uid),before)
+            with SessionLocal() as db:
+                eid=db.execute(text("SELECT id FROM public.lgd_sio_signed_events WHERE payment_id=:pid"),{"pid":pid}).scalar_one()
+            job=dict(kind="payment",event_id=eid,email=self.email.lower(),period_start=self.start,
+                     period_end=self.end,reconciliation_ref="ci-b8-synthetic-verified")
+            self.assertEqual(run_verified_cycle(SessionLocal,[job])["jobs"],["baseline"])
+            self.assertEqual(self.usage(uid),before)
+            self.assertEqual(run_verified_cycle(SessionLocal,[job])["jobs"],["duplicate"])
+            self.assertEqual(self.usage(uid),before)
+
+
 if __name__ == "__main__":
     setup_schema()
     unittest.main(verbosity=2)

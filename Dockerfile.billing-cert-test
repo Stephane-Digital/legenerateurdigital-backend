@@ -1,0 +1,11 @@
+# SB.3 B.9.2: dedicated capture runtime, never the existing LGD image.
+FROM python:3.11-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.billing-cert-test.txt .
+RUN pip install --no-cache-dir -r requirements.billing-cert-test.txt && \
+    useradd --system --uid 10001 --no-create-home lgd
+COPY billing_cert_test/__init__.py billing_cert_test/config.py billing_cert_test/intake.py billing_cert_test/journal.py billing_cert_test/app.py /app/billing_cert_test/
+USER 10001
+EXPOSE 8000
+CMD ["sh","-c","exec uvicorn billing_cert_test.app:create_app --factory --host 0.0.0.0 --port ${PORT:-8000} --no-proxy-headers --no-access-log --workers 1"]

@@ -1,0 +1,46 @@
+name: SB.3 B.9.2 - isolated capture certification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated:
+    if: github.ref == 'refs/heads/test/sb3-b9-2-capture'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: b9_ci_owner
+          POSTGRES_PASSWORD: fixture-ci-owner-password-no-live-secret
+          POSTGRES_DB: lgd_billing_certification_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U b9_ci_owner -d lgd_billing_certification_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dedicated runtime and HTTP test client
+        run: python -m pip install -r requirements.billing-cert-test.txt httpx==0.28.1
+      - name: Compile and run B9.2 tests
+        run: |
+          python -m compileall -q billing_cert_test scripts/preprod/run_b9_capture_integration.py tests/test_billing_cert_test.py
+          python -m unittest discover -s tests -p test_billing_cert_test.py -v
+      - name: Certify disposable PostgreSQL 18
+        env:
+          APP_ENV: test
+          LGD_B9_CI_DISPOSABLE: "1"
+        run: python scripts/preprod/run_b9_capture_integration.py
+      - name: Build dedicated image and verify isolation
+        run: |
+          docker build -f Dockerfile.billing-cert-test -t lgd-b9-capture-ci .
+          docker run --rm --network none --entrypoint python lgd-b9-capture-ci -c "import billing_cert_test.app, importlib.util as u; assert u.find_spec('main') is None; assert u.find_spec('services') is None; assert u.find_spec('routes') is None; assert u.find_spec('stripe') is None; print('B9.2 image isolated')"

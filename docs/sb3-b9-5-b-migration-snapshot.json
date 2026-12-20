@@ -1,0 +1,374 @@
+{
+  "schema": "lgd.sb3.b95b.preparation.v1",
+  "observed_on": "2026-12-20",
+  "baseline": {
+    "commit": "9f5c81eccab0ff77ec3fe5e47a2b1a095e21a0bc",
+    "tree": "91bb9a4812808511e545c995e07ff4db1f213c75",
+    "local_log_sha256": "c680b54759774730479fe8e2c9677ff9eb973813efeb99b630d6d31acd5270de",
+    "local_controls_pass": 16,
+    "local_controls_total": 16,
+    "protected_tables": 20
+  },
+  "source_refs": {
+    "main": {
+      "sha": "c79df01278d4c41094ab68f6c0fc542dbd52fee6",
+      "legacy": true,
+      "alternate": true,
+      "v2": false
+    },
+    "clean_backend_prod": {
+      "sha": "dca585a928aa4c92ba96a50dfccb28db6b667f97",
+      "legacy": true,
+      "alternate": true,
+      "v2": false
+    },
+    "candidate": {
+      "sha": "9f5c81eccab0ff77ec3fe5e47a2b1a095e21a0bc",
+      "legacy": false,
+      "alternate": false,
+      "v2": true
+    },
+    "deployed_sha": null
+  },
+  "systeme": {
+    "account": "shared_current",
+    "funnels": {
+      "count": 62,
+      "has_more": false,
+      "active": [
+        {
+          "id": 6294704,
+          "name": "Le Générateur Digital"
+        },
+        {
+          "id": 7200666,
+          "name": "WhiteLabel FR eur"
+        }
+      ],
+      "known_ids": [
+        340487,
+        340496,
+        340675,
+        350686,
+        454281,
+        547873,
+        550095,
+        566832,
+        1021014,
+        1021897,
+        1105080,
+        1220121,
+        1477478,
+        1499409,
+        1500662,
+        1510696,
+        1513186,
+        1514480,
+        1515804,
+        1540582,
+        1549333,
+        1552089,
+        1552630,
+        1557935,
+        1557951,
+        1568355,
+        1571134,
+        1576135,
+        1586341,
+        1601363,
+        1601508,
+        1601641,
+        1601725,
+        1604270,
+        1644438,
+        1693792,
+        1693798,
+        1693820,
+        1745039,
+        1757652,
+        1757675,
+        1764107,
+        1764123,
+        1764139,
+        1767561,
+        1767568,
+        1792468,
+        1803801,
+        1803804,
+        1803809,
+        1804982,
+        1807874,
+        1809167,
+        1809652,
+        1809658,
+        1813582,
+        1887349,
+        1887360,
+        1887364,
+        1887365,
+        6294704,
+        7200666
+      ]
+    },
+    "lgd": {
+      "funnel_id": 6294704,
+      "trial_step_id": 23758836,
+      "sale_step_id": 22927242,
+      "offer_id": 4781000,
+      "digital_product_id": 3358202,
+      "affiliate_commission": 60,
+      "payout_delay_days": 30,
+      "coupons": [],
+      "bumps": [],
+      "currency": "eur",
+      "disable_tax": false,
+      "known_step_ids": [
+        22927242,
+        23758836,
+        23760162,
+        23786773,
+        23787370,
+        23787378,
+        24023791,
+        24026853,
+        26535560,
+        26535601
+      ]
+    },
+    "price_plans": {
+      "count": 27,
+      "has_more": false,
+      "known_ids": [
+        341237,
+        341240,
+        341242,
+        342841,
+        361290,
+        382177,
+        382182,
+        386866,
+        386871,
+        389009,
+        2853413,
+        2853479,
+        2854412,
+        3114409,
+        3114411,
+        3114412,
+        3259736,
+        3259739,
+        3259741,
+        3259742,
+        3259754,
+        3259756,
+        3259757,
+        3289769,
+        3309682,
+        3309684,
+        3309687
+      ],
+      "one_euro_eur_count": 0,
+      "current_lgd": [
+        {
+          "id": 3309682,
+          "cents": 2900,
+          "currency": "eur",
+          "type": "subscription",
+          "interval": "month",
+          "count": 1,
+          "trial_period": 0,
+          "limit_of_payments": null
+        },
+        {
+          "id": 3309684,
+          "cents": 6700,
+          "currency": "eur",
+          "type": "subscription",
+          "interval": "month",
+          "count": 1,
+          "trial_period": 0,
+          "limit_of_payments": null
+        },
+        {
+          "id": 3309687,
+          "cents": 9700,
+          "currency": "eur",
+          "type": "subscription",
+          "interval": "month",
+          "count": 1,
+          "trial_period": 0,
+          "limit_of_payments": null
+        }
+      ]
+    },
+    "rules": {
+      "has_more": false,
+      "items": [
+        {
+          "id": 2226294,
+          "active": true,
+          "trigger": "form_subscribed",
+          "step_id": 23758836,
+          "actions": [
+            "add_tag",
+            "send_webhook"
+          ],
+          "destination": "legacy-commercial"
+        },
+        {
+          "id": 2226328,
+          "active": true,
+          "trigger": "new_sale",
+          "step_id": 22927242,
+          "actions": [
+            "add_tag",
+            "send_webhook"
+          ],
+          "destination": "legacy-commercial"
+        },
+        {
+          "id": 2254502,
+          "active": true,
+          "trigger": "sale_canceled",
+          "step_id": 22927242,
+          "actions": [
+            "send_webhook",
+            "send_email"
+          ],
+          "destination": "legacy-commercial"
+        },
+        {
+          "id": 2226376,
+          "active": true,
+          "trigger": "subscription_payment_failed",
+          "step_id": 22927242,
+          "actions": [
+            "remove_tag",
+            "send_email",
+            "send_webhook"
+          ],
+          "destination": "legacy-commercial"
+        },
+        {
+          "id": 572366,
+          "active": true,
+          "trigger": "form_subscribed",
+          "step_id": 5347582,
+          "actions": [
+            "subscribe_to_campaign",
+            "add_tag"
+          ],
+          "destination": null
+        }
+      ],
+      "legacy_destination": "https://legenerateurdigital-backend-m9b5.onrender.com/webhooks/systemeio/"
+    },
+    "workflows": {
+      "has_more": false,
+      "items": [
+        {
+          "id": 516320,
+          "name": "Vente annulée",
+          "active": true,
+          "triggers": [
+            {
+              "type": "sale_canceled",
+              "step_id": 22927242
+            },
+            {
+              "type": "tag_added",
+              "tag_id": 2010931
+            }
+          ],
+          "actions": [
+            "send_webhook",
+            "remove_tag",
+            "send_email"
+          ],
+          "destination": "legacy-commercial"
+        },
+        {
+          "id": 570080,
+          "name": "Trial LGD",
+          "active": false
+        }
+      ]
+    },
+    "native": {
+      "source": "user_screenshots_not_live_inventory",
+      "observed_hooks": 1,
+      "observed_events": [
+        "SALE_NEW_V1",
+        "SALE_CANCELED_V1"
+      ],
+      "documented_scope": "account",
+      "filter_per_funnel_attested": false,
+      "delivery_isolation_attested": false,
+      "actual_subscription_ids_attested": false
+    },
+    "payment": {
+      "available_methods": [
+        "paypal-rest",
+        "stripe:applepay",
+        "stripe:bancontact",
+        "stripe:card",
+        "stripe:googlepay",
+        "stripe:ideal",
+        "stripe:klarna",
+        "stripe:multibanco"
+      ],
+      "reported_funnel_methods": [],
+      "reported_offer_methods": [],
+      "previous_report_methods": [
+        "stripe:card",
+        "stripe:ideal"
+      ],
+      "configuration_attested": false,
+      "isolated_stripe_binding_attested": false
+    }
+  },
+  "stripe": {
+    "connected_context": "acct_1TOJ29QzGKzqWybW",
+    "name": "LGD TEST",
+    "livemode": false,
+    "systeme_link_attested": false,
+    "payment_cross_provider_link_attested": false
+  },
+  "draft": {
+    "status": "offline_only",
+    "funnel_id": null,
+    "step_id": null,
+    "offer_id": null,
+    "product_id": null,
+    "price_plan_id": null,
+    "contact_id": null,
+    "cents": 100,
+    "currency": "eur",
+    "recurrence": "monthly",
+    "trial_period": 0,
+    "affiliate_commission": 0,
+    "resources": [],
+    "payment_methods": [],
+    "tags": [],
+    "automation_rules": [],
+    "workflows": [],
+    "activation_enabled": false,
+    "webhook_connected": false,
+    "payment_enabled": false,
+    "auto_deploy": false,
+    "rights_enabled": false
+  },
+  "gates": {
+    "prod_deployed_identity": false,
+    "prod_compatible_intake_certified": false,
+    "authoritative_trial_evidence": false,
+    "authoritative_payment_and_period_evidence": false,
+    "authoritative_cancellation_evidence": false,
+    "rollback_without_unsafe_ingress_certified": false,
+    "provider_scoped_delivery": false,
+    "stripe_sandbox_binding": false,
+    "immutable_payment_link": false,
+    "isolated_test_runtime_tls": false,
+    "operator_activation_go": false
+  }
+}

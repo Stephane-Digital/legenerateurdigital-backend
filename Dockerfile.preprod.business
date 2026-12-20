@@ -14,6 +14,7 @@ COPY routes/__init__.py routes/auth.py routes/auth_activation.py routes/ai_quota
 COPY services/__init__.py services/auth_service.py services/ai_quota_service.py services/ai_generation_access.py services/user_entitlements.py services/pending_access_service.py services/activation_policy.py services/ia_quota_admin.py /app/services/
 COPY services/trial_decision_service.py services/trial_risk_engine.py services/trial_email_service.py services/trial_shield_service.py services/trial_ip_service.py services/turnstile_service.py /app/services/
 COPY services/systemeio_access_service.py services/systemeio_billing_service.py services/systemeio_signed_event_service.py /app/services/
+COPY services/lgd_billing_shield.py services/lgd_commercial_ingress_guard.py /app/services/
 COPY services/integrations/__init__.py services/integrations/systeme_subscription_service.py /app/services/integrations/
 COPY routes/business_assets.py /app/routes/
 COPY services/business_storage.py services/coach_profile_service.py services/business_document_extraction.py /app/services/

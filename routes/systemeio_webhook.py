@@ -20,12 +20,13 @@ from services.pending_access_service import (
     upsert_pending_access,
 )
 from services.email_activation_service import send_activation_email_safely
+from services.lgd_commercial_ingress_guard import receive_legacy, review_event
 
 router = APIRouter(prefix="/webhooks/systemeio", tags=["Systeme.io Webhook"])
 
 DEFAULT_FRONT_URL = "https://legenerateurdigital-front.vercel.app"
 DEFAULT_TOKEN_HOURS = 24
-ROUTE_VERSION = "LGD_TOKEN_SYSTEM_PROD_V3_2026_05_14_SIO_CANCEL_SYNC"
+ROUTE_VERSION = "LGD_SB3_B9_5_A_TEST_COMMERCIAL_GUARDS"
 
 
 class SystemeioTestPayload(BaseModel):
@@ -470,227 +471,30 @@ def _create_activation_package(
 
 
 def _process_event(*, db: Session, event: str, payload: dict) -> dict:
-    event = _infer_event_from_payload(payload, event)
-
-    print("🔥 WEBHOOK SIO PAYLOAD:", payload)
-    print("🔥 EVENT:", event)
-
-    email = _extract_email(payload)
-    if not email:
-        raise HTTPException(status_code=400, detail="Missing email")
-
-    full_name = _extract_full_name(payload)
-
-    if _is_trial_event(event, payload):
-        # A form replay must never downgrade an existing account or renew its trial.
-        if _get_user_by_email(db, email):
-            db.commit()
-            return {"status": "ignored", "reason": "trial_existing_account"}
-        pending = upsert_pending_access(
-            db=db,
-            email=email,
-            full_name=full_name,
-            access_type="trial",
-            plan="trial",
-            source_event=event,
-            payload=payload,
-            duration_days=7,
-        )
-        if not pending.get("created"):
-            return {"status": "ignored", "reason": "trial_already_requested"}
-
-        token_bundle = _create_activation_package(
-            db=db,
-            email=email,
-            access_type="trial",
-            plan="trial",
-            expires_in_hours=48,
-        )
-
-        email_delivery = send_activation_email_safely(
-            to_email=email,
-            activation_url=str(token_bundle.get("activation_url") or ""),
-            access_type="trial",
-            plan="trial",
-            expires_in_hours=48,
-            full_name=full_name,
-        )
-
-        db.commit()
-        return {
-            "status": "trial_pending",
-            "email": email,
-            "trial_ends_at": pending.get("ends_at"),
-            "pending": pending,
-            "email_delivery": email_delivery,
-            **token_bundle,
-        }
-
-    priceplan = payload.get("pricePlan") or payload.get("price_plan") or {}
-    priceplan_id = priceplan.get("id") if isinstance(priceplan, dict) else None
-
-    try:
-        priceplan_id = int(priceplan_id)
-    except Exception:
-        priceplan_id = None
-
-    plan = _resolve_plan(priceplan_id)
-    user_id = _get_user_by_email(db, email)
-
-    if _is_cancellation_event(event, payload) or event in {"SALE_CANCELED", "SALE_CANCELLED", "SUBSCRIPTION_CANCELED", "SUBSCRIPTION_CANCELLED"}:
-        if not user_id:
-            return {"status": "ignored", "reason": "user_not_found", "email": email, "event": event}
-
-        clear_plan_override(db, user_id=int(user_id))
-        sync_plan_quotas(db=db, user_id=int(user_id), plan="canceled")
-        db.commit()
-        return {"status": "canceled", "plan": "canceled", "email": email, "event": event}
-
-    if event == "NEW_SALE":
-        if not plan:
-            return {"status": "ignored", "reason": "unknown_plan", "email": email}
-
-        pending = upsert_pending_access(
-            db=db,
-            email=email,
-            full_name=full_name,
-            access_type="paid",
-            plan=plan,
-            source_event=event,
-            payload=payload,
-            duration_days=None,
-        )
-
-        token_bundle = _create_activation_package(
-            db=db,
-            email=email,
-            access_type="paid",
-            plan=plan,
-            expires_in_hours=48,
-        )
-
-        email_delivery = send_activation_email_safely(
-            to_email=email,
-            activation_url=str(token_bundle.get("activation_url") or ""),
-            access_type="paid",
-            plan=plan,
-            expires_in_hours=48,
-            full_name=full_name,
-        )
-
-        if user_id:
-            sync_plan_quotas(db=db, user_id=int(user_id), plan=plan)
-            mark_pending_access_active(db=db, email=email)
-            db.commit()
-            return {
-                "status": "success_existing_user",
-                "email": email,
-                "plan": plan,
-                "pending": pending,
-                "email_delivery": email_delivery,
-                **token_bundle,
-            }
-
-        db.commit()
-        return {
-            "status": "paid_pending",
-            "email": email,
-            "plan": plan,
-            "pending": pending,
-            "email_delivery": email_delivery,
-            **token_bundle,
-        }
-
-    return {"status": "ignored", "event": event, "email": email}
+    # Historical direct callers have no entitlement authority either.
+    return review_event(event, payload)
 
 
-def _public_webhook_result(result: dict) -> dict:
-    # Never disclose the emailed bearer link or provider response to a webhook caller.
-    safe = {k: result[k] for k in ("status", "reason", "plan", "event") if k in result}
-    if isinstance(result.get("email_delivery"), dict):
-        safe["email_sent"] = result["email_delivery"].get("sent") is True
-    return safe
-
-
-async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
-    try:
-        raw = await request.body()
-        raw_text = raw.decode("utf-8", errors="replace") if raw else "{}"
-
-        try:
-            payload = json.loads(raw_text) if raw_text.strip() else {}
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid JSON payload")
-
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="Payload must be a JSON object")
-
-        secret = (settings.SYSTEMEIO_WEBHOOK_SECRET or "").strip()
-        signature = request.headers.get("X-Webhook-Signature", "")
-        event = (request.headers.get("X-Webhook-Event", "") or "").upper()
-
-        # Compatibilité LGD :
-        # - Les vrais webhooks signés restent vérifiés.
-        # - Les actions Systeme.io "Appeler un webhook" depuis une page/tunnel ne fournissent pas toujours
-        #   X-Webhook-Signature / X-Webhook-Event. Elles sont maintenant acceptées et l'événement
-        #   est déduit du payload/tag LGD_TRIAL_7J.
-        if signature and secret:
-            expected = _compute_signature(secret, raw)
-            if not hmac.compare_digest(signature, expected):
-                raise HTTPException(status_code=401, detail="Invalid signature")
-
-        inferred_event = _infer_event_from_payload(payload, event)
-        extracted_email = _extract_email(payload)
-
-        _log_systemeio_payload(
-            db,
-            event=inferred_event,
-            email=extracted_email,
-            payload=payload,
-            headers=_safe_headers_for_log(request),
-        )
-
-        return _public_webhook_result(_process_event(db=db, event=event, payload=payload))
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        print("❌ WEBHOOK ERROR:", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Impossible de traiter cet événement.")
+async def _handle_systemeio_webhook(request: Request) -> dict:
+    return await receive_legacy(request, settings.SYSTEMEIO_WEBHOOK_SECRET)
 
 
 @router.post("")
-async def systemeio_webhook_no_slash(request: Request, db: Session = Depends(get_db)):
-    return await _handle_systemeio_webhook(request=request, db=db)
+async def systemeio_webhook_no_slash(request: Request):
+    return await _handle_systemeio_webhook(request=request)
 
 
 @router.post("/")
-async def systemeio_webhook(request: Request, db: Session = Depends(get_db)):
-    return await _handle_systemeio_webhook(request=request, db=db)
+async def systemeio_webhook(request: Request):
+    return await _handle_systemeio_webhook(request=request)
 
 
 @router.post("/test")
-async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depends(get_db), user=Depends(get_current_user)):
+async def systemeio_webhook_test(data: SystemeioTestPayload, user=Depends(get_current_user)):
     if not user.get("is_admin", False):
         raise HTTPException(403, detail="Accès administrateur requis")
-    try:
-        inferred_event = _infer_event_from_payload(data.payload, data.event)
-        extracted_email = _extract_email(data.payload)
-        _log_systemeio_payload(
-            db,
-            event=inferred_event,
-            email=extracted_email,
-            payload=data.payload,
-            headers={"source": "manual_test_endpoint"},
-        )
-        return _public_webhook_result(_process_event(db=db, event=data.event, payload=data.payload))
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        print("❌ WEBHOOK TEST ERROR:", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Impossible de traiter cet événement.")
+    # Admin diagnostics are not signed provider evidence and never mutate.
+    return review_event(data.event, data.payload)
 
 
 @router.get("/version")

@@ -13,6 +13,7 @@ from sqlalchemy import inspect as sqla_inspect, text
 from sqlalchemy.orm import Session
 
 from services.ai_quota_service import get_or_create_quota
+from services.lgd_commercial_ingress_guard import review_event
 
 
 DEFAULT_PLAN = "essentiel"
@@ -364,70 +365,6 @@ def apply_webhook_event(
     payload: Dict[str, Any],
     event_name: Any,
 ) -> Dict[str, Any]:
-    normalized_event = _extract_event_name(event_name, payload)
-    email = _extract_payload_email(payload)
-    if not email:
-        raise HTTPException(status_code=400, detail='Missing email')
-
-    user_id = _get_user_id_by_email(db, email)
-    if not user_id:
-        return {
-            'status': 'ignored',
-            'reason': 'user_not_found',
-            'email': email,
-            'event': normalized_event,
-        }
-
-    if normalized_event in {'NEW_SALE', 'SALE_COMPLETED', 'PURCHASE'}:
-        plan = plan_from_priceplan_id(_extract_priceplan_id(payload))
-        if not plan:
-            return {
-                'status': 'ignored',
-                'reason': 'unknown_plan',
-                'email': email,
-                'user_id': user_id,
-                'event': normalized_event,
-            }
-        result = sync_local_subscription_state(
-            db,
-            user_id=user_id,
-            plan=plan,
-            reset_usage=True,
-            source='systeme_webhook_new_sale',
-        )
-        return {
-            'status': 'success',
-            'email': email,
-            'event': normalized_event,
-            **result,
-        }
-
-    if normalized_event in {'SALE_CANCELED', 'SALE_CANCELLED', 'SUBSCRIPTION_CANCELED', 'SUBSCRIPTION_CANCELLED'}:
-        result = sync_local_subscription_state(
-            db,
-            user_id=user_id,
-            plan=DEFAULT_PLAN,
-            reset_usage=True,
-            source='systeme_webhook_sale_canceled',
-        )
-        return {
-            'status': 'canceled',
-            'email': email,
-            'event': normalized_event,
-            **result,
-        }
-
-    if normalized_event in {'SUBSCRIPTION_PAYMENT_FAILED', 'PAYMENT_FAILED'}:
-        return {
-            'status': 'received',
-            'email': email,
-            'user_id': user_id,
-            'event': normalized_event,
-        }
-
-    return {
-        'status': 'ignored',
-        'email': email,
-        'user_id': user_id,
-        'event': normalized_event,
-    }
+    # No proof of payment or subscription identity is supplied to this legacy
+    # interface. It cannot change a plan or reset usage, even when called directly.
+    return review_event(event_name, payload)

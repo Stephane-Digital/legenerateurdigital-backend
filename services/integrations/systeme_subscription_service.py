@@ -12,7 +12,8 @@ from fastapi import HTTPException
 from sqlalchemy import inspect as sqla_inspect, text
 from sqlalchemy.orm import Session
 
-from services.ai_quota_service import get_or_create_quota
+from services.ai_quota_service import sync_commercial_plan
+from services.commercial_event_ledger import lock_subject
 
 
 DEFAULT_PLAN = "essentiel"
@@ -20,6 +21,7 @@ PLAN_LIMITS = {
     "essentiel": 2_000_000,
     "pro": 6_000_000,
     "ultime": 15_000_000,
+    "canceled": 0,
 }
 
 
@@ -30,6 +32,8 @@ def _setting(name: str, default: Any = None) -> Any:
 
 def _normalize_plan(plan: Any) -> str:
     p = str(plan or "").strip().lower()
+    if p in {"canceled", "cancelled", "inactive", "stopped"}:
+        return "canceled"
     if p in {"ultimate", "ultime"}:
         return "ultime"
     if p in {"pro", "professional"}:
@@ -82,6 +86,8 @@ def compute_webhook_signature(secret: str, raw_body: bytes) -> str:
 
 
 def verify_webhook_signature(secret: str, raw_body: bytes, provided_signature: str) -> bool:
+    if not isinstance(secret, str) or len(secret.encode('utf-8')) < 32 or not isinstance(provided_signature, str):
+        return False
     expected = compute_webhook_signature(secret, raw_body)
     return bool(provided_signature) and hmac.compare_digest(provided_signature, expected)
 
@@ -139,44 +145,22 @@ def sync_local_subscription_state(
     plan: str,
     reset_usage: bool,
     source: str,
+    commit: bool = True,
 ) -> Dict[str, Any]:
-    final_plan = _normalize_plan(plan)
-    tokens_limit = _limit_for_plan(final_plan)
-
-    _set_users_plan(db, int(user_id), final_plan)
-
-    updated_features: list[str] = []
-    for feature in _all_quota_features_for_user(db, int(user_id)):
-        quota = get_or_create_quota(db, int(user_id), feature=feature)
-
-        if hasattr(quota, 'plan'):
-            quota.plan = final_plan
-        if hasattr(quota, 'credits'):
-            quota.credits = tokens_limit
-        if hasattr(quota, 'tokens_limit'):
-            quota.tokens_limit = tokens_limit
-        if hasattr(quota, 'limit_tokens'):
-            quota.limit_tokens = tokens_limit
-        if reset_usage:
-            if hasattr(quota, 'tokens_used'):
-                quota.tokens_used = 0
-            if hasattr(quota, 'used_tokens'):
-                quota.used_tokens = 0
-            if hasattr(quota, 'remaining'):
-                quota.remaining = tokens_limit
-
-        db.add(quota)
-        updated_features.append(feature)
-
-    db.commit()
-
+    # Kept for the authenticated account-cancellation caller. The requested
+    # reset flag is intentionally NOT an authorization to mint tokens.
+    if plan not in PLAN_LIMITS:
+        raise HTTPException(409, detail="Plan commercial à rapprocher.")
+    sync_commercial_plan(db, int(user_id), plan)
+    if commit:
+        db.commit()
     return {
         'ok': True,
         'user_id': int(user_id),
-        'plan': final_plan,
-        'tokens_limit': tokens_limit,
-        'quota_features_updated': updated_features,
-        'reset_usage': bool(reset_usage),
+        'plan': plan,
+        'tokens_limit': _limit_for_plan(plan),
+        'quota_features_updated': ['global', 'coach'],
+        'reset_usage': False,
         'source': source,
     }
 
@@ -292,13 +276,24 @@ def cancel_subscription_for_user(
     )
 
     if _normalize_cancel_mode(cancel_mode) == 'immediate':
-        local = sync_local_subscription_state(
-            db,
-            user_id=user_id,
-            plan=DEFAULT_PLAN,
-            reset_usage=True,
-            source='auth_cancel_immediate',
-        )
+        # The remote call has succeeded. Preserve usage and serialize local
+        # cancellation against verified webhooks for the same subject.
+        try:
+            lock_subject(db, email)
+            local = sync_local_subscription_state(
+                db, user_id=user_id, plan="canceled", reset_usage=False,
+                source="auth_cancel_immediate", commit=False,
+            )
+            subject = hashlib.sha256(("sio:subject:" + email.lower()).encode()).hexdigest()
+            db.execute(text("""
+                UPDATE lgd_commercial_bindings SET state='canceled',
+                   occurred_at=GREATEST(occurred_at,CURRENT_TIMESTAMP)
+                WHERE subject_key=:subject
+            """), {"subject":subject})
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
     else:
         local = {
             'ok': True,
@@ -371,70 +366,5 @@ def apply_webhook_event(
     payload: Dict[str, Any],
     event_name: Any,
 ) -> Dict[str, Any]:
-    normalized_event = _extract_event_name(event_name, payload)
-    email = _extract_payload_email(payload)
-    if not email:
-        raise HTTPException(status_code=400, detail='Missing email')
-
-    user_id = _get_user_id_by_email(db, email)
-    if not user_id:
-        return {
-            'status': 'ignored',
-            'reason': 'user_not_found',
-            'email': email,
-            'event': normalized_event,
-        }
-
-    if normalized_event in {'NEW_SALE', 'SALE_COMPLETED', 'PURCHASE'}:
-        plan = plan_from_priceplan_id(_extract_priceplan_id(payload))
-        if not plan:
-            return {
-                'status': 'ignored',
-                'reason': 'unknown_plan',
-                'email': email,
-                'user_id': user_id,
-                'event': normalized_event,
-            }
-        result = sync_local_subscription_state(
-            db,
-            user_id=user_id,
-            plan=plan,
-            reset_usage=True,
-            source='systeme_webhook_new_sale',
-        )
-        return {
-            'status': 'success',
-            'email': email,
-            'event': normalized_event,
-            **result,
-        }
-
-    if normalized_event in {'SALE_CANCELED', 'SALE_CANCELLED', 'SUBSCRIPTION_CANCELED', 'SUBSCRIPTION_CANCELLED'}:
-        result = sync_local_subscription_state(
-            db,
-            user_id=user_id,
-            plan=DEFAULT_PLAN,
-            reset_usage=True,
-            source='systeme_webhook_sale_canceled',
-        )
-        return {
-            'status': 'canceled',
-            'email': email,
-            'event': normalized_event,
-            **result,
-        }
-
-    if normalized_event in {'SUBSCRIPTION_PAYMENT_FAILED', 'PAYMENT_FAILED'}:
-        return {
-            'status': 'received',
-            'email': email,
-            'user_id': user_id,
-            'event': normalized_event,
-        }
-
-    return {
-        'status': 'ignored',
-        'email': email,
-        'user_id': user_id,
-        'event': normalized_event,
-    }
+    """Compatibility symbol only: raw dictionaries are not authenticated proof."""
+    raise HTTPException(401, detail="Utilisez la réception commerciale authentifiée.")

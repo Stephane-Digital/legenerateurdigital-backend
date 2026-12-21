@@ -1,9 +1,5 @@
-import json
-import hmac
-import hashlib
 import secrets
 from datetime import datetime, timedelta
-from typing import Any, Optional, Set
 
 from fastapi import APIRouter, Request, HTTPException, Depends
 from pydantic import BaseModel
@@ -13,19 +9,17 @@ from sqlalchemy.orm import Session
 from database import get_db
 from routes.auth import get_current_user
 from config.settings import settings
-from services.ai_quota_service import sync_plan_quotas
-from services.user_entitlements import clear_plan_override
-from services.pending_access_service import (
-    mark_pending_access_active,
-    upsert_pending_access,
-)
+from services.ai_quota_service import sync_commercial_plan
+from services.pending_access_service import ensure_pending_access_table, upsert_pending_access
+from services.commercial_event_guard import MAX_BODY, authenticate, classify, Command
+from services import commercial_event_ledger as ledger
 from services.email_activation_service import send_activation_email_safely
 
 router = APIRouter(prefix="/webhooks/systemeio", tags=["Systeme.io Webhook"])
 
 DEFAULT_FRONT_URL = "https://legenerateurdigital-front.vercel.app"
 DEFAULT_TOKEN_HOURS = 24
-ROUTE_VERSION = "LGD_TOKEN_SYSTEM_PROD_V3_2026_05_14_SIO_CANCEL_SYNC"
+ROUTE_VERSION = "LGD_FINAL_PROD_1_BIS_AUTHENTICATED_INGRESS"
 
 
 class SystemeioTestPayload(BaseModel):
@@ -33,53 +27,14 @@ class SystemeioTestPayload(BaseModel):
     payload: dict
 
 
-def _compute_signature(secret: str, raw_body: bytes) -> str:
-    return hmac.new(
-        secret.encode("utf-8"),
-        raw_body,
-        hashlib.sha256,
-    ).hexdigest()
-
-
-def _ids_from_settings(name: str) -> Set[int]:
-    raw = getattr(settings, name, "") or ""
-    raw = str(raw).strip()
-    if not raw:
-        return set()
-
-    out: Set[int] = set()
-    for part in raw.split(","):
-        p = part.strip()
-        if not p:
-            continue
-        try:
-            out.add(int(p))
-        except Exception:
-            pass
-    return out
-
-
-def _resolve_plan(priceplan_id: Optional[int]) -> Optional[str]:
-    if priceplan_id is None:
-        return None
-
-    if priceplan_id in _ids_from_settings("SYSTEMEIO_PRICEPLAN_ULTIME_IDS"):
-        return "ultime"
-    if priceplan_id in _ids_from_settings("SYSTEMEIO_PRICEPLAN_PRO_IDS"):
-        return "pro"
-    if priceplan_id in _ids_from_settings("SYSTEMEIO_PRICEPLAN_ESSENTIEL_IDS"):
-        return "essentiel"
-
-    return None
-
-
 def _get_user_by_email(db: Session, email: str):
-    result = db.execute(
-        text("SELECT id FROM users WHERE LOWER(email) = LOWER(:email) LIMIT 1"),
+    rows = db.execute(
+        text("SELECT id FROM users WHERE LOWER(email)=LOWER(:email) ORDER BY id LIMIT 2"),
         {"email": email},
-    ).fetchone()
-
-    return result[0] if result else None
+    ).fetchall()
+    if len(rows) > 1:
+        raise HTTPException(409, detail="Identité commerciale ambiguë.")
+    return rows[0][0] if rows else None
 
 
 def _current_database_name(db: Session) -> str:
@@ -88,144 +43,6 @@ def _current_database_name(db: Session) -> str:
         return str(row["db_name"]) if row and row.get("db_name") else "unknown"
     except Exception:
         return "unknown"
-
-
-def _payload_text(payload: Any) -> str:
-    try:
-        return json.dumps(payload, ensure_ascii=False).lower()
-    except Exception:
-        return str(payload).lower()
-
-
-def _find_first_value_by_keys(data: Any, keys: set[str]) -> Optional[Any]:
-    if isinstance(data, dict):
-        for key, value in data.items():
-            if str(key).strip().lower() in keys and value not in (None, ""):
-                return value
-
-        for value in data.values():
-            found = _find_first_value_by_keys(value, keys)
-            if found not in (None, ""):
-                return found
-
-    if isinstance(data, list):
-        for item in data:
-            found = _find_first_value_by_keys(item, keys)
-            if found not in (None, ""):
-                return found
-
-    return None
-
-
-def _extract_email(payload: dict) -> str:
-    customer = payload.get("customer") if isinstance(payload, dict) else None
-    contact = payload.get("contact") if isinstance(payload, dict) else None
-
-    candidates = [
-        customer.get("email") if isinstance(customer, dict) else None,
-        contact.get("email") if isinstance(contact, dict) else None,
-        payload.get("email") if isinstance(payload, dict) else None,
-        payload.get("contact_email") if isinstance(payload, dict) else None,
-        payload.get("customer_email") if isinstance(payload, dict) else None,
-        _find_first_value_by_keys(payload, {"email", "contact_email", "customer_email"}),
-    ]
-
-    for candidate in candidates:
-        clean = str(candidate or "").strip().lower()
-        if "@" in clean:
-            return clean
-
-    return ""
-
-
-def _extract_full_name(payload: dict) -> Optional[str]:
-    customer = payload.get("customer") if isinstance(payload, dict) else None
-    contact = payload.get("contact") if isinstance(payload, dict) else None
-
-    direct = (
-        customer.get("name") if isinstance(customer, dict) else None
-    ) or (
-        contact.get("name") if isinstance(contact, dict) else None
-    ) or (
-        payload.get("name") if isinstance(payload, dict) else None
-    ) or (
-        payload.get("full_name") if isinstance(payload, dict) else None
-    ) or (
-        payload.get("fullName") if isinstance(payload, dict) else None
-    ) or _find_first_value_by_keys(payload, {"name", "full_name", "fullname"})
-
-    if direct:
-        return str(direct).strip()
-
-    first_name = _find_first_value_by_keys(payload, {"first_name", "firstname", "prenom", "prénom"})
-    last_name = _find_first_value_by_keys(payload, {"last_name", "lastname", "nom"})
-
-    joined = " ".join([str(v).strip() for v in (first_name, last_name) if str(v or "").strip()])
-    return joined or None
-
-
-def _is_trial_event(event: str, payload: dict) -> bool:
-    event_value = str(event or "").strip().lower()
-    raw = _payload_text(payload)
-
-    trial_keywords = (
-        "trial",
-        "essai",
-        "7 jours",
-        "7j",
-        "gratuit",
-        "free trial",
-        "essai gratuit",
-        "lgd_trial_7j",
-    )
-
-    if any(keyword in event_value for keyword in trial_keywords):
-        return True
-
-    if any(keyword in raw for keyword in trial_keywords):
-        return True
-
-    return False
-
-
-def _is_cancellation_event(event: str, payload: dict) -> bool:
-    event_value = str(event or "").strip().lower()
-    raw = _payload_text(payload)
-
-    cancel_keywords = (
-        "sale_canceled", "sale_cancelled",
-        "subscription_canceled", "subscription_cancelled",
-        "subscription.canceled", "subscription.cancelled",
-        "abonnement annul", "désabonnement", "desabonnement",
-        "canceled", "cancelled", "refund", "refunded",
-    )
-
-    return any(keyword in event_value for keyword in cancel_keywords) or any(keyword in raw for keyword in cancel_keywords)
-
-
-def _infer_event_from_payload(payload: dict, fallback: str = "") -> str:
-    direct = (
-        fallback
-        or (payload.get("event") if isinstance(payload, dict) else "")
-        or (payload.get("type") if isinstance(payload, dict) else "")
-        or (payload.get("event_type") if isinstance(payload, dict) else "")
-    )
-
-    direct = str(direct or "").strip().upper()
-    if direct:
-        return direct
-
-    if _is_cancellation_event("", payload):
-        return "SUBSCRIPTION_CANCELED"
-
-    if _is_trial_event("", payload):
-        return "TRIAL_OPTIN"
-
-    raw = _payload_text(payload)
-    if "new_sale" in raw or "sale" in raw or "priceplan" in raw or "price_plan" in raw:
-        return "NEW_SALE"
-
-    return "UNKNOWN"
 
 
 def _frontend_base_url() -> str:
@@ -272,76 +89,6 @@ def _ensure_systemeio_webhook_logs_table(db: Session) -> None:
     db.flush()
 
 
-def _safe_headers_for_log(request: Request) -> dict:
-    safe_headers: dict[str, str] = {}
-    hidden_headers = {
-        "authorization",
-        "cookie",
-        "x-api-key",
-        "x-webhook-signature",
-    }
-
-    try:
-        for key, value in request.headers.items():
-            clean_key = str(key or "").strip()
-            if not clean_key:
-                continue
-            if clean_key.lower() in hidden_headers:
-                safe_headers[clean_key] = "***hidden***"
-            else:
-                safe_headers[clean_key] = str(value or "")
-    except Exception:
-        return {}
-
-    return safe_headers
-
-
-def _log_systemeio_payload(
-    db: Session,
-    *,
-    event: str,
-    email: str,
-    payload: dict,
-    headers: dict,
-) -> None:
-    try:
-        _ensure_systemeio_webhook_logs_table(db)
-        db.execute(
-            text(
-                """
-                INSERT INTO systemeio_webhook_logs (
-                    event,
-                    email,
-                    payload_json,
-                    headers_json,
-                    route_version,
-                    db_name
-                )
-                VALUES (
-                    :event,
-                    :email,
-                    CAST(:payload_json AS JSONB),
-                    CAST(:headers_json AS JSONB),
-                    :route_version,
-                    :db_name
-                )
-                """
-            ),
-            {
-                "event": str(event or "UNKNOWN"),
-                "email": str(email or "").strip().lower() or None,
-                "payload_json": json.dumps(payload or {}, ensure_ascii=False),
-                "headers_json": json.dumps(headers or {}, ensure_ascii=False),
-                "route_version": ROUTE_VERSION,
-                "db_name": _current_database_name(db),
-            },
-        )
-        db.flush()
-    except Exception as e:
-        # Diagnostic non bloquant : le webhook doit continuer même si la table/log échoue.
-        print("⚠️ WEBHOOK SIO LOG SKIPPED:", repr(e))
-
-
 def _ensure_activation_tokens_table(db: Session) -> None:
     db.execute(
         text(
@@ -373,14 +120,6 @@ def _ensure_activation_tokens_table(db: Session) -> None:
             """
             CREATE UNIQUE INDEX IF NOT EXISTS ix_activation_tokens_token
             ON activation_tokens (token)
-            """
-        )
-    )
-    db.execute(
-        text(
-            """
-            ALTER TABLE activation_tokens
-            ALTER COLUMN created_at SET DEFAULT NOW()
             """
         )
     )
@@ -469,195 +208,131 @@ def _create_activation_package(
     }
 
 
-def _process_event(*, db: Session, event: str, payload: dict) -> dict:
-    event = _infer_event_from_payload(payload, event)
+def _name(body):
+    root = body.get("data") if isinstance(body.get("data"), dict) else body
+    for value in (root.get("full_name"), root.get("name")):
+        if isinstance(value, str) and 0 < len(value.strip()) <= 255:
+            return value.strip()
+    for key in ("customer", "contact"):
+        obj = root.get(key)
+        if isinstance(obj, dict):
+            parts = [obj.get("first_name"), obj.get("last_name")]
+            value = " ".join(x.strip() for x in parts if isinstance(x, str) and x.strip())
+            if 0 < len(value) <= 255:
+                return value
+    return None
 
-    print("🔥 WEBHOOK SIO PAYLOAD:", payload)
-    print("🔥 EVENT:", event)
 
-    email = _extract_email(payload)
-    if not email:
-        raise HTTPException(status_code=400, detail="Missing email")
+def _process_event(*, db: Session, command: Command, full_name=None):
+    """Only invoked after verification, scoped classification and receipt claim.
 
-    full_name = _extract_full_name(payload)
-
-    if _is_trial_event(event, payload):
-        # A form replay must never downgrade an existing account or renew its trial.
-        if _get_user_by_email(db, email):
-            db.commit()
-            return {"status": "ignored", "reason": "trial_existing_account"}
-        pending = upsert_pending_access(
-            db=db,
-            email=email,
-            full_name=full_name,
-            access_type="trial",
-            plan="trial",
-            source_event=event,
-            payload=payload,
-            duration_days=7,
-        )
-        if not pending.get("created"):
-            return {"status": "ignored", "reason": "trial_already_requested"}
-
-        token_bundle = _create_activation_package(
-            db=db,
-            email=email,
-            access_type="trial",
-            plan="trial",
-            expires_in_hours=48,
-        )
-
-        email_delivery = send_activation_email_safely(
-            to_email=email,
-            activation_url=str(token_bundle.get("activation_url") or ""),
-            access_type="trial",
-            plan="trial",
-            expires_in_hours=48,
-            full_name=full_name,
-        )
-
-        db.commit()
-        return {
-            "status": "trial_pending",
-            "email": email,
-            "trial_ends_at": pending.get("ends_at"),
-            "pending": pending,
-            "email_delivery": email_delivery,
-            **token_bundle,
-        }
-
-    priceplan = payload.get("pricePlan") or payload.get("price_plan") or {}
-    priceplan_id = priceplan.get("id") if isinstance(priceplan, dict) else None
-
-    try:
-        priceplan_id = int(priceplan_id)
-    except Exception:
-        priceplan_id = None
-
-    plan = _resolve_plan(priceplan_id)
+    The caller owns the transaction. This function never commits, never sends
+    email and never resets an existing account's consumed quota.
+    """
+    email, plan, kind = command.email, command.plan, command.kind
     user_id = _get_user_by_email(db, email)
-
-    if _is_cancellation_event(event, payload) or event in {"SALE_CANCELED", "SALE_CANCELLED", "SUBSCRIPTION_CANCELED", "SUBSCRIPTION_CANCELLED"}:
-        if not user_id:
-            return {"status": "ignored", "reason": "user_not_found", "email": email, "event": event}
-
-        clear_plan_override(db, user_id=int(user_id))
-        sync_plan_quotas(db=db, user_id=int(user_id), plan="canceled")
-        db.commit()
-        return {"status": "canceled", "plan": "canceled", "email": email, "event": event}
-
-    if event == "NEW_SALE":
-        if not plan:
-            return {"status": "ignored", "reason": "unknown_plan", "email": email}
-
-        pending = upsert_pending_access(
-            db=db,
-            email=email,
-            full_name=full_name,
-            access_type="paid",
-            plan=plan,
-            source_event=event,
-            payload=payload,
-            duration_days=None,
-        )
-
-        token_bundle = _create_activation_package(
-            db=db,
-            email=email,
-            access_type="paid",
-            plan=plan,
-            expires_in_hours=48,
-        )
-
-        email_delivery = send_activation_email_safely(
-            to_email=email,
-            activation_url=str(token_bundle.get("activation_url") or ""),
-            access_type="paid",
-            plan=plan,
-            expires_in_hours=48,
-            full_name=full_name,
-        )
-
+    # Keep historical pending records only with minimized, authenticated facts.
+    facts = {"kind":kind, "business_key":command.business_key, "step_id":command.scope_id}
+    if kind == "trial":
         if user_id:
-            sync_plan_quotas(db=db, user_id=int(user_id), plan=plan)
-            mark_pending_access_active(db=db, email=email)
-            db.commit()
-            return {
-                "status": "success_existing_user",
-                "email": email,
-                "plan": plan,
-                "pending": pending,
-                "email_delivery": email_delivery,
-                **token_bundle,
-            }
+            return {"status":"ignored","reason":"trial_existing_account"}, None
+        pending = upsert_pending_access(db=db,email=email,full_name=full_name,
+            access_type="trial",plan="trial",source_event="TRIAL_OPTIN",payload=facts,
+            duration_days=7,commit=False)
+        if not pending.get("created"):
+            return {"status":"ignored","reason":"trial_already_requested"}, None
+        package = _create_activation_package(db,email=email,access_type="trial",plan="trial",expires_in_hours=48)
+        return {"status":"trial_pending","plan":"trial"}, package
 
-        db.commit()
-        return {
-            "status": "paid_pending",
-            "email": email,
-            "plan": plan,
-            "pending": pending,
-            "email_delivery": email_delivery,
-            **token_bundle,
-        }
+    previous = ledger.binding(db, command)
+    if kind == "cancel":
+        # A sale for another product/order cannot cancel the current plan.
+        if (previous is None or previous["business_key"] != command.business_key
+                or previous["plan"] != plan):
+            return {"status":"review","reason":"commercial_binding_required"}, None
+        if previous["state"] == "canceled" or command.occurred_at < previous["occurred_at"]:
+            return {"status":"ignored","reason":"obsolete_cancel"}, None
+        ensure_pending_access_table(db, commit=False)
+        db.execute(text("""
+            UPDATE pending_access SET status='paid_canceled',updated_at=NOW()
+            WHERE LOWER(email)=LOWER(:email) AND access_type='paid'
+        """), {"email":email})
+        # A cancellation arriving before activation must invalidate the link.
+        db.execute(text("""
+            UPDATE activation_tokens SET used=TRUE,used_at=NOW()
+            WHERE LOWER(email)=LOWER(:email) AND used=FALSE
+        """), {"email":email})
+        if user_id:
+            sync_commercial_plan(db,int(user_id),"canceled")
+        ledger.record_binding(db,command,"canceled")
+        return {"status":"canceled","plan":"canceled"}, None
 
-    return {"status": "ignored", "event": event, "email": email}
-
-
-def _public_webhook_result(result: dict) -> dict:
-    # Never disclose the emailed bearer link or provider response to a webhook caller.
-    safe = {k: result[k] for k in ("status", "reason", "plan", "event") if k in result}
-    if isinstance(result.get("email_delivery"), dict):
-        safe["email_sent"] = result["email_delivery"].get("sent") is True
-    return safe
+    if kind != "sale":
+        return {"status":"ignored","reason":"unsupported_event"}, None
+    if ledger.prior_cancel(db, command):
+        return {"status":"review","reason":"order_already_canceled"}, None
+    if previous is not None and (command.occurred_at <= previous["occurred_at"]
+                                or command.business_key == previous["business_key"]):
+        return {"status":"ignored","reason":"obsolete_sale"}, None
+    pending = upsert_pending_access(db=db,email=email,full_name=full_name,
+        access_type="paid",plan=plan,source_event="NEW_SALE",payload=facts,duration_days=None,commit=False)
+    if not pending.get("created"):
+        raise HTTPException(409, detail="Accès commercial à rapprocher.")
+    ledger.record_binding(db,command,"active")
+    if user_id:
+        # Existing users keep their current login and entire consumption.
+        sync_commercial_plan(db,int(user_id),plan)
+        db.execute(text("""
+            UPDATE pending_access SET status='paid_active',updated_at=NOW()
+            WHERE email=:email AND status='paid_pending'
+        """), {"email":email})
+        return {"status":"success_existing_user","plan":plan}, None
+    package = _create_activation_package(db,email=email,access_type="paid",plan=plan,expires_in_hours=48)
+    return {"status":"paid_pending","plan":plan}, package
 
 
 async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
     try:
-        raw = await request.body()
-        raw_text = raw.decode("utf-8", errors="replace") if raw else "{}"
-
-        try:
-            payload = json.loads(raw_text) if raw_text.strip() else {}
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid JSON payload")
-
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="Payload must be a JSON object")
-
-        secret = (settings.SYSTEMEIO_WEBHOOK_SECRET or "").strip()
-        signature = request.headers.get("X-Webhook-Signature", "")
-        event = (request.headers.get("X-Webhook-Event", "") or "").upper()
-
-        # Compatibilité LGD :
-        # - Les vrais webhooks signés restent vérifiés.
-        # - Les actions Systeme.io "Appeler un webhook" depuis une page/tunnel ne fournissent pas toujours
-        #   X-Webhook-Signature / X-Webhook-Event. Elles sont maintenant acceptées et l'événement
-        #   est déduit du payload/tag LGD_TRIAL_7J.
-        if signature and secret:
-            expected = _compute_signature(secret, raw)
-            if not hmac.compare_digest(signature, expected):
-                raise HTTPException(status_code=401, detail="Invalid signature")
-
-        inferred_event = _infer_event_from_payload(payload, event)
-        extracted_email = _extract_email(payload)
-
-        _log_systemeio_payload(
-            db,
-            event=inferred_event,
-            email=extracted_email,
-            payload=payload,
-            headers=_safe_headers_for_log(request),
-        )
-
-        return _public_webhook_result(_process_event(db=db, event=event, payload=payload))
-
+        # Bound incoming bodies before parsing or persistence.
+        body = bytearray()
+        async for part in request.stream():
+            if len(body) + len(part) > MAX_BODY:
+                raise HTTPException(413, detail="Notification trop volumineuse.")
+            body.extend(part)
+        verified = authenticate(bytes(body),request.headers,settings.SYSTEMEIO_WEBHOOK_SECRET or "")
+        command = classify(verified)
+        if not isinstance(command, Command):
+            return command
+        full_name = _name(verified.body)
+        ledger.lock_subject(db, command.email)
+        if not ledger.claim(db, command):
+            db.rollback()
+            return {"status":"ignored","reason":"duplicate_event"}
+        result, package = _process_event(db=db,command=command,full_name=full_name)
+        ledger.finish(db,command,result["status"])
+        db.commit()
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
-        print("❌ WEBHOOK ERROR:", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Impossible de traiter cet événement.")
+        print("WEBHOOK ERROR:", type(e).__name__)
+        raise HTTPException(503, detail="Réception commerciale indisponible.") from None
+
+    # Commit receipt + rights + pending access + token first. Mail is not part
+    # of the DB transaction. A duplicate cannot create another token or email.
+    # An unconfirmed delivery requires controlled operator recovery, never a
+    # second commercial mutation or invented provider success.
+    if package is not None:
+        try:
+            delivery = send_activation_email_safely(
+                to_email=command.email,activation_url=package["activation_url"],
+                access_type="trial" if command.kind == "trial" else "paid",
+                plan=command.plan,expires_in_hours=48,full_name=full_name)
+            result["email_sent"] = isinstance(delivery,dict) and delivery.get("sent") is True
+        except Exception:
+            result["email_sent"] = False
+    return result
 
 
 @router.post("")
@@ -674,23 +349,8 @@ async def systemeio_webhook(request: Request, db: Session = Depends(get_db)):
 async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depends(get_db), user=Depends(get_current_user)):
     if not user.get("is_admin", False):
         raise HTTPException(403, detail="Accès administrateur requis")
-    try:
-        inferred_event = _infer_event_from_payload(data.payload, data.event)
-        extracted_email = _extract_email(data.payload)
-        _log_systemeio_payload(
-            db,
-            event=inferred_event,
-            email=extracted_email,
-            payload=data.payload,
-            headers={"source": "manual_test_endpoint"},
-        )
-        return _public_webhook_result(_process_event(db=db, event=data.event, payload=data.payload))
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        print("❌ WEBHOOK TEST ERROR:", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Impossible de traiter cet événement.")
+    # Admin diagnostics must never be an alternative unsigned commercial path.
+    return {"status":"review","reason":"manual_test_read_only"}
 
 
 @router.get("/version")

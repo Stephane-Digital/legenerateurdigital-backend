@@ -305,6 +305,50 @@ def sync_plan_quotas(db: Session, user_id: int, plan: str) -> None:
     db.flush()
 
 
+def sync_commercial_plan(db: Session, user_id: int, plan: str) -> None:
+    """Change rights without minting tokens or changing historical daily buckets.
+
+    Must share the ingress receipt transaction. Lock the canonical global row
+    before entitlements, matching update_quota's lock order. Missing global
+    state is a reconciliation problem, not an implicit Essentiel entitlement.
+    """
+    from fastapi import HTTPException
+    if plan not in {"essentiel", "pro", "ultime", "canceled"}:
+        raise HTTPException(409, detail="Plan commercial à vérifier.")
+    if QuotaModel is None:
+        raise HTTPException(503, detail="Droits IA indisponibles.")
+    uid = int(user_id)
+    row = db.query(QuotaModel).filter(QuotaModel.user_id == uid,
+                                    QuotaModel.feature == _CANONICAL_FEATURE
+                                    ).populate_existing().with_for_update().one_or_none()
+    if row is None:
+        raise HTTPException(409, detail="Quota canonique à rapprocher.")
+    if plan == "canceled":
+        clear_plan_override(db, user_id=uid)
+    set_base_plan(db, user_id=uid, base_plan=plan, source="verified_commercial_event")
+    effective, _ = get_effective_plan(db, user_id=uid, base_plan=plan)
+    if plan == "canceled":
+        effective = "canceled"
+    if effective not in {"essentiel", "pro", "ultime", "azur", "canceled"}:
+        raise HTTPException(409, detail="Droits IA à rapprocher.")
+    limit = _default_limit_for_plan(effective)
+    _set_plan(row, effective)
+    _set_limit(row, limit)
+    _set_remaining(row, max(limit - _get_used(row), 0))
+    db.add(row)
+    for feature in _LEGACY_FEATURES_TO_SYNC:
+        old = _query_quota(db, uid, feature)
+        if old is not None:
+            _set_plan(old, effective)
+            _set_limit(old, limit)
+            _set_remaining(old, max(limit - _get_used(old), 0))
+            db.add(old)
+    # Update the current day only; never reset usage. The creation of a daily
+    # bucket for a new UTC day naturally starts at zero as in normal quota use.
+    _get_daily_quota(db, uid, plan=effective, monthly_limit=limit)
+    db.flush()
+
+
 def update_quota(db: Session, user_id: int, amount: int, feature: str = _CANONICAL_FEATURE, *, commit: bool = True):
     """Décrémente réellement le quota IA.
 

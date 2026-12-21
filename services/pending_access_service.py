@@ -8,7 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 
-def ensure_pending_access_table(db: Session) -> None:
+def ensure_pending_access_table(db: Session, *, commit: bool = True) -> None:
     db.execute(
         text(
             """
@@ -29,7 +29,10 @@ def ensure_pending_access_table(db: Session) -> None:
             """
         )
     )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 def upsert_pending_access(
@@ -41,8 +44,13 @@ def upsert_pending_access(
     source_event: str | None = None,
     payload: dict[str, Any] | None = None,
     duration_days: int | None = 7,
+    *,
+    commit: bool = True,
 ) -> dict[str, Any]:
-    ensure_pending_access_table(db)
+    if commit:
+        ensure_pending_access_table(db)
+    else:
+        ensure_pending_access_table(db, commit=False)
 
     clean_email = (email or "").strip().lower()
     clean_access_type = str(access_type or "trial").strip().lower()
@@ -108,7 +116,10 @@ def upsert_pending_access(
         },
     )
     written = result.scalar_one_or_none() is not None
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
     if not written:
         return {"email": clean_email, "status": "trial_already_requested", "created": False}

@@ -16,6 +16,7 @@ from services.auth_service import (
     hash_password,
 )
 from services.activation_policy import validate_activation, token_is_valid, validate_password
+from services.commercial_event_ledger import lock_subject
 from services.trial_decision_service import evaluate_trial_activation
 from services.trial_ip_service import trusted_client_ip
 from services.turnstile_service import public_config, required_for_trial, verify_and_reserve
@@ -268,6 +269,12 @@ def activate_token(payload: ActivationTokenPayload, response: Response, db: Sess
 @router.post("/consume-token")
 def consume_token(payload: ConsumeTokenPayload, request: Request = None, db: Session = Depends(get_db)):
     try:
+        # Resolve the subject before row locks, matching the webhook lock
+        # order. Re-read and validate the token after the shared email lock.
+        initial = _get_token_metadata(db, payload.token)
+        if not initial or not _is_token_valid(initial):
+            raise HTTPException(400, detail="Token invalide, expiré ou déjà utilisé.")
+        lock_subject(db, str(initial["email"] or "").strip().lower())
         record = _lock_token_for_consumption(db, payload.token)
         if not record:
             raise HTTPException(
@@ -276,6 +283,8 @@ def consume_token(payload: ConsumeTokenPayload, request: Request = None, db: Ses
             )
 
         token_email = str(record["email"] or "").strip().lower()
+        if token_email != str(initial["email"] or "").strip().lower():
+            raise HTTPException(409, detail="Lien modifié. Recommencez.")
         payload_email = str(payload.email or "").strip().lower()
         if payload_email and payload_email != token_email:
             raise HTTPException(403, detail="Ce lien ne correspond pas à cet email.")

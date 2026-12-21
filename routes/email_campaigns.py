@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from config.settings import settings
 from database import get_db
+from services.ai_generation_access import require_generation_access
 from models.email_campaign_model import EmailCampaign
 from models.user_model import User
 from schemas.email_campaign_schema import (
@@ -118,6 +119,7 @@ def generate_email_campaign(
     db: Session = Depends(get_db),
     user=Depends(get_email_campaign_user),
 ):
+    require_generation_access(db, user.id)
     sequence = generate_email_campaign_sequence(payload.model_dump())
 
     amount = _estimate_email_generation_cost(sequence)

@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from database import get_db
+from services.ai_generation_access import require_generation_access
 from models.lead_engine_memory_model import LeadEngineMemory
 from routes.auth import get_current_user
 from schemas.lead_engine_memory import LeadGenerateRequest, LeadMemoryCreate
@@ -150,6 +151,7 @@ def generate(
     current_user=Depends(get_current_user),
 ):
     user_id = _user_id(current_user)
+    require_generation_access(db, user_id)
     mode = "creation"
     reference = None
     instruction = None

@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 from sqlalchemy.orm import Session
+from sqlalchemy.dialects.postgresql import insert
 
 from models.coach_profile_model import CoachProfile
 
@@ -124,6 +125,48 @@ def normalize_business_project(value: Optional[Dict[str, Any]] = None) -> Dict[s
     return merged
 
 
+def _locked_profile(db: Session, user_id: int) -> CoachProfile:
+    get_or_create(db, user_id)
+    return db.query(CoachProfile).filter(CoachProfile.user_id == int(user_id)).populate_existing().with_for_update().one()
+
+
+def _write_state(cp: CoachProfile) -> Dict[str, Any]:
+    # Refuse to turn corrupt persisted JSON into an empty profile on a write.
+    value = json.loads(cp.profile_json or "{}")
+    if not isinstance(value, dict):
+        raise ValueError("Invalid stored profile")
+    return value
+
+
+def _preserve_project_memory(existing, incoming, *, allow_mission_append=False):
+    """Server memory wins over client snapshots; dedicated legacy mission append remains supported."""
+    if not isinstance(existing, dict):
+        existing = {}
+    if not isinstance(incoming, dict):
+        return existing
+    result = _deep_merge(existing, {k: v for k, v in incoming.items() if k != "business_memory_v4"})
+    memory = existing.get("business_memory_v4")
+    supplied = incoming.get("business_memory_v4")
+    if isinstance(memory, dict):
+        memory = dict(memory)
+    else:
+        memory = {}
+    if allow_mission_append and isinstance(supplied, dict):
+        additions = supplied.get("mission_results")
+        old_results = memory.get("mission_results", {})
+        if isinstance(additions, dict) and isinstance(old_results, dict):
+            # Immutable existing results. The legacy UI creates a fresh result key for each declaration.
+            fresh = {k: v for k, v in additions.items()
+                     if k not in old_results and isinstance(v, dict)
+                     and v.get("source") == "user_feedback"
+                     and v.get("status") in ("declared_completed", "in_progress")}
+            if fresh:
+                memory["mission_results"] = {**old_results, **fresh}
+    if "business_memory_v4" in existing or "business_memory_v4" in incoming or memory:
+        result["business_memory_v4"] = memory
+    return result
+
+
 def patch_business_project(
     db: Session,
     user_id: int,
@@ -133,14 +176,14 @@ def patch_business_project(
     Helper dédié à Coach Alex FormAction.
     Permet aux routes Coach de mémoriser un projet sans écraser le reste du profil.
     """
-    cp = get_or_create(db, user_id)
-    current = _safe_json_loads(cp.profile_json)
+    cp = _locked_profile(db, user_id)
+    current = _write_state(cp)
 
     existing = current.get("alex_business_project")
     if not isinstance(existing, dict):
         existing = {}
 
-    next_project = normalize_business_project(_deep_merge(existing, patch or {}))
+    next_project = normalize_business_project(_preserve_project_memory(existing, patch or {}, allow_mission_append=True))
     # Preserve a stable revision for future decision requests.
     previous_memory = existing.get("business_memory_v4")
     previous_revision = previous_memory.get("revision", 0) if isinstance(previous_memory, dict) else 0
@@ -150,7 +193,7 @@ def patch_business_project(
 
     current["alex_business_project"] = next_project
 
-    cp.profile_json = _safe_json_dumps(current)
+    cp.profile_json = json.dumps(current, ensure_ascii=False, allow_nan=False)
     cp.updated_at = datetime.utcnow()
 
     db.add(cp)
@@ -165,11 +208,11 @@ def get_or_create(db: Session, user_id: int) -> CoachProfile:
     if cp:
         return cp
 
-    cp = CoachProfile(user_id=int(user_id), profile_json="{}", updated_at=datetime.utcnow(), created_at=datetime.utcnow())
-    db.add(cp)
+    db.execute(insert(CoachProfile).values(user_id=int(user_id), profile_json="{}",
+               updated_at=datetime.utcnow(), created_at=datetime.utcnow())
+               .on_conflict_do_nothing(index_elements=["user_id"]))
     db.commit()
-    db.refresh(cp)
-    return cp
+    return db.query(CoachProfile).filter(CoachProfile.user_id == int(user_id)).populate_existing().one()
 
 
 def read_profile(db: Session, user_id: int) -> Dict[str, Any]:
@@ -185,27 +228,18 @@ def write_profile_replace(
     level: Optional[str] = None,
     time_per_day: Optional[int] = None,
 ) -> CoachProfile:
-    cp = get_or_create(db, user_id)
-    # S3.B : un PUT de profil Business ne doit jamais effacer l'historique
-    # conversationnel, géré uniquement par les routes /coach/conversation.
-    current = _safe_json_loads(cp.profile_json)
+    cp = _locked_profile(db, user_id)
+    current = _write_state(cp)
     next_profile = dict(profile or {})
-    # Dynamic mission activation is server-owned, never accepted from legacy snapshots.
-    next_profile.pop("alex_dynamic_mission_v1", None)
-    if "alex_dynamic_mission_v1" in current:
-        next_profile["alex_dynamic_mission_v1"] = current["alex_dynamic_mission_v1"]
-    if "alex_conversation_v1" in current:
-        next_profile["alex_conversation_v1"] = current["alex_conversation_v1"]
-    # A legacy full-profile write must not erase the V4 memory.
-    old_project = current.get("alex_business_project")
-    new_project = next_profile.get("alex_business_project")
-    if isinstance(old_project, dict) and isinstance(old_project.get("business_memory_v4"), dict):
-        if not isinstance(new_project, dict):
-            next_profile["alex_business_project"] = old_project
-        elif "business_memory_v4" not in new_project:
-            next_profile["alex_business_project"] = _deep_merge(old_project, new_project)
-
-    cp.profile_json = _safe_json_dumps(next_profile)
+    for key in ("alex_dynamic_mission_v1", "alex_conversation_v1"):
+        next_profile.pop(key, None)
+        if key in current:
+            next_profile[key] = current[key]
+    if "alex_business_project" in current or "alex_business_project" in next_profile:
+        next_profile["alex_business_project"] = _preserve_project_memory(
+            current.get("alex_business_project"), next_profile.get("alex_business_project"))
+    
+    cp.profile_json = json.dumps(next_profile, ensure_ascii=False, allow_nan=False)
 
     if intent is not None:
         cp.intent = intent
@@ -232,14 +266,17 @@ def write_profile_patch(
     level: Optional[str] = None,
     time_per_day: Optional[int] = None,
 ) -> CoachProfile:
-    cp = get_or_create(db, user_id)
+    cp = _locked_profile(db, user_id)
+    current = _write_state(cp)
+    if isinstance(patch, dict):
+        changes = {k: v for k, v in patch.items()
+                   if k not in ("alex_dynamic_mission_v1", "alex_conversation_v1")}
+        if "alex_business_project" in changes:
+            changes["alex_business_project"] = _preserve_project_memory(
+                current.get("alex_business_project"), changes["alex_business_project"])
+        current = _deep_merge(current, changes)
 
-    current = _safe_json_loads(cp.profile_json)
-    if patch and isinstance(patch, dict):
-        # deep merge LGD — protège les sous-objets persistants comme alex_business_project.
-        current = _deep_merge(current, {k: v for k, v in patch.items() if k != "alex_dynamic_mission_v1"})
-
-    cp.profile_json = _safe_json_dumps(current)
+    cp.profile_json = json.dumps(current)
 
     if intent is not None:
         cp.intent = intent

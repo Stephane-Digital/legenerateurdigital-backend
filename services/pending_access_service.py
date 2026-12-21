@@ -53,7 +53,7 @@ def upsert_pending_access(
     status = "trial_pending" if clean_access_type == "trial" else "paid_pending"
     payload_text = json.dumps(payload or {}, ensure_ascii=False)
 
-    db.execute(
+    result = db.execute(
         text(
             """
             INSERT INTO pending_access (
@@ -91,6 +91,8 @@ def upsert_pending_access(
                 ends_at = EXCLUDED.ends_at,
                 webhook_payload = EXCLUDED.webhook_payload,
                 updated_at = NOW()
+            WHERE EXCLUDED.access_type <> 'trial'
+            RETURNING id
             """
         ),
         {
@@ -105,10 +107,15 @@ def upsert_pending_access(
             "webhook_payload": payload_text,
         },
     )
+    written = result.scalar_one_or_none() is not None
     db.commit()
+
+    if not written:
+        return {"email": clean_email, "status": "trial_already_requested", "created": False}
 
     return {
         "email": clean_email,
+        "created": True,
         "status": status,
         "access_type": clean_access_type,
         "plan": clean_plan,

@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from database import get_db
+from routes.auth import get_current_user
 from config.settings import settings
 from services.ai_quota_service import sync_plan_quotas
 from services.user_entitlements import clear_plan_override
@@ -481,6 +482,10 @@ def _process_event(*, db: Session, event: str, payload: dict) -> dict:
     full_name = _extract_full_name(payload)
 
     if _is_trial_event(event, payload):
+        # A form replay must never downgrade an existing account or renew its trial.
+        if _get_user_by_email(db, email):
+            db.commit()
+            return {"status": "ignored", "reason": "trial_existing_account"}
         pending = upsert_pending_access(
             db=db,
             email=email,
@@ -491,6 +496,8 @@ def _process_event(*, db: Session, event: str, payload: dict) -> dict:
             payload=payload,
             duration_days=7,
         )
+        if not pending.get("created"):
+            return {"status": "ignored", "reason": "trial_already_requested"}
 
         token_bundle = _create_activation_package(
             db=db,
@@ -508,20 +515,6 @@ def _process_event(*, db: Session, event: str, payload: dict) -> dict:
             expires_in_hours=48,
             full_name=full_name,
         )
-
-        user_id = _get_user_by_email(db, email)
-        if user_id:
-            sync_plan_quotas(db=db, user_id=int(user_id), plan="trial")
-            mark_pending_access_active(db=db, email=email)
-            db.commit()
-            return {
-                "status": "trial_active_existing_user",
-                "plan": "trial",
-                "email": email,
-                "pending": pending,
-                "email_delivery": email_delivery,
-                **token_bundle,
-            }
 
         db.commit()
         return {
@@ -611,6 +604,14 @@ def _process_event(*, db: Session, event: str, payload: dict) -> dict:
     return {"status": "ignored", "event": event, "email": email}
 
 
+def _public_webhook_result(result: dict) -> dict:
+    # Never disclose the emailed bearer link or provider response to a webhook caller.
+    safe = {k: result[k] for k in ("status", "reason", "plan", "event") if k in result}
+    if isinstance(result.get("email_delivery"), dict):
+        safe["email_sent"] = result["email_delivery"].get("sent") is True
+    return safe
+
+
 async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
     try:
         raw = await request.body()
@@ -649,14 +650,14 @@ async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
             headers=_safe_headers_for_log(request),
         )
 
-        return _process_event(db=db, event=event, payload=payload)
+        return _public_webhook_result(_process_event(db=db, event=event, payload=payload))
 
     except HTTPException:
         raise
     except Exception as e:
         db.rollback()
-        print("❌ WEBHOOK ERROR:", repr(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        print("❌ WEBHOOK ERROR:", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Impossible de traiter cet événement.")
 
 
 @router.post("")
@@ -670,7 +671,9 @@ async def systemeio_webhook(request: Request, db: Session = Depends(get_db)):
 
 
 @router.post("/test")
-async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depends(get_db)):
+async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    if not user.get("is_admin", False):
+        raise HTTPException(403, detail="Accès administrateur requis")
     try:
         inferred_event = _infer_event_from_payload(data.payload, data.event)
         extracted_email = _extract_email(data.payload)
@@ -681,13 +684,13 @@ async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depen
             payload=data.payload,
             headers={"source": "manual_test_endpoint"},
         )
-        return _process_event(db=db, event=data.event, payload=data.payload)
+        return _public_webhook_result(_process_event(db=db, event=data.event, payload=data.payload))
     except HTTPException:
         raise
     except Exception as e:
         db.rollback()
-        print("❌ WEBHOOK TEST ERROR:", repr(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        print("❌ WEBHOOK TEST ERROR:", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Impossible de traiter cet événement.")
 
 
 @router.get("/version")

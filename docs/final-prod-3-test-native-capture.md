@@ -10,6 +10,8 @@ la DB TEST et interdit les secrets LGD_SIO_ génériques. Ce correctif ajoute
 uniquement un observateur signé à cette image TEST. Le nouveau nom de branche
 est explicitement accepté par le bootstrap et explicitement refusé par main.py.
 Le runtime, le service, la base, le rôle et la vérification TLS restent inchangés.
+Le mode capture est refusé avant toute maintenance au démarrage (initialisation
+Business/Alex, diagnostics B2/B3/B4). Les modes existants restent intacts si capture off.
 
 ## Récepteur sans effet métier
 

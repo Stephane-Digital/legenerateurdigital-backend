@@ -237,6 +237,13 @@ def create_app():
     runtime=load_runtime()
     verify_installed(runtime.db)
     try:
+        from preprod_native_capture import configure as configure_capture
+        native_capture=configure_capture(os.environ)
+        if native_capture is not None and (
+                os.getenv("LGD_PREPROD_BUSINESS_SCHEMA_INIT","off")!="off"
+                or os.getenv("LGD_PREPROD_ALEX_SCHEMA_INIT","off")!="off"
+                or any(os.getenv("LGD_PREPROD_"+k,"off")!="off" for k in ("B2","B3","B4"))):
+            raise boot.PreprodRejected("Native capture conflicts with TEST startup maintenance")
         from preprod_r2_runtime import load_config as storage_config, TestStorage
         from preprod_business_schema import hosted_schema
         config=storage_config(os.environ)
@@ -275,10 +282,6 @@ def create_app():
                 hosted_schema(runtime.db)
             if alex_mode=="read-v1":
                 alex_schema(runtime.db)
-        from preprod_native_capture import configure as configure_capture
-        native_capture=configure_capture(os.environ)
-        if native_capture is not None and (init!="off" or alex_init!="off"):
-            raise boot.PreprodRejected("Native capture conflicts with schema maintenance")
         configure_runtime(runtime)
         sys.addaudithook(reject_python_egress)
         _database_guard()

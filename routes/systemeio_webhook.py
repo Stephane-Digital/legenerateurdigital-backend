@@ -1,4 +1,5 @@
 import secrets
+import os
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Request, HTTPException, Depends
@@ -9,17 +10,21 @@ from sqlalchemy.orm import Session
 from database import get_db
 from routes.auth import get_current_user
 from config.settings import settings
-from services.ai_quota_service import sync_commercial_plan
+from services.ai_quota_service import sync_commercial_plan, renew_native_commercial_quota
 from services.pending_access_service import ensure_pending_access_table, upsert_pending_access
 from services.commercial_event_guard import MAX_BODY, authenticate, classify, Command
 from services import commercial_event_ledger as ledger
+from services import native_commercial_contract as native_contract
+from services import native_commercial_lifecycle as native_lifecycle
+from services.native_stripe_observer import capture as capture_stripe
+from services.commercial_native_proof import Review as StripeReview
 from services.email_activation_service import send_activation_email_safely
 
 router = APIRouter(prefix="/webhooks/systemeio", tags=["Systeme.io Webhook"])
 
 DEFAULT_FRONT_URL = "https://legenerateurdigital-front.vercel.app"
 DEFAULT_TOKEN_HOURS = 24
-ROUTE_VERSION = "LGD_FINAL_PROD_1_BIS_AUTHENTICATED_INGRESS"
+ROUTE_VERSION = "LGD_FINAL_PROD_2_NATIVE_AUTHORITY"
 
 
 class SystemeioTestPayload(BaseModel):
@@ -300,16 +305,31 @@ async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
                 raise HTTPException(413, detail="Notification trop volumineuse.")
             body.extend(part)
         verified = authenticate(bytes(body),request.headers,settings.SYSTEMEIO_WEBHOOK_SECRET or "")
-        command = classify(verified)
-        if not isinstance(command, Command):
-            return command
         full_name = _name(verified.body)
-        ledger.lock_subject(db, command.email)
-        if not ledger.claim(db, command):
-            db.rollback()
-            return {"status":"ignored","reason":"duplicate_event"}
-        result, package = _process_event(db=db,command=command,full_name=full_name)
-        ledger.finish(db,command,result["status"])
+        if native_contract.enabled(os.environ) and verified.kind in native_contract.KINDS:
+            # Native authority replaces legacy commercial grants in this mode.
+            # A trusted legacy relay alone cannot bypass the signed SIO pair.
+            if not verified.native:
+                return {"status":"review","reason":"native_authority_required"}
+            result,package=native_lifecycle.handle(db,verified,env=os.environ,process=_process_event,
+                         find_user=_get_user_by_email,renew=renew_native_commercial_quota,full_name=full_name)
+            if package is not None:
+                delivery_email=str(verified.body["customer"]["email"]).lower()
+                delivery_kind="paid"
+                delivery_plan=result["plan"]
+        else:
+            command = classify(verified)
+            if not isinstance(command, Command):
+                return command
+            ledger.lock_subject(db, command.email)
+            if not ledger.claim(db, command):
+                db.rollback()
+                return {"status":"ignored","reason":"duplicate_event"}
+            result, package = _process_event(db=db,command=command,full_name=full_name)
+            ledger.finish(db,command,result["status"])
+            delivery_email=command.email
+            delivery_kind="trial" if command.kind=="trial" else "paid"
+            delivery_plan=command.plan
         db.commit()
     except HTTPException:
         db.rollback()
@@ -326,9 +346,9 @@ async def _handle_systemeio_webhook(request: Request, db: Session) -> dict:
     if package is not None:
         try:
             delivery = send_activation_email_safely(
-                to_email=command.email,activation_url=package["activation_url"],
-                access_type="trial" if command.kind == "trial" else "paid",
-                plan=command.plan,expires_in_hours=48,full_name=full_name)
+                to_email=delivery_email,activation_url=package["activation_url"],
+                access_type=delivery_kind,
+                plan=delivery_plan,expires_in_hours=48,full_name=full_name)
             result["email_sent"] = isinstance(delivery,dict) and delivery.get("sent") is True
         except Exception:
             result["email_sent"] = False
@@ -344,6 +364,36 @@ async def systemeio_webhook_no_slash(request: Request, db: Session = Depends(get
 async def systemeio_webhook(request: Request, db: Session = Depends(get_db)):
     return await _handle_systemeio_webhook(request=request, db=db)
 
+
+
+@router.post("/stripe-proof")
+async def observe_stripe_native(request: Request, db: Session = Depends(get_db)):
+    # Independent observation only, never calls commercial rights/usage code.
+    if os.environ.get("LGD_NATIVE_PROOF_ENABLED", "0") != "1":
+        raise HTTPException(503, detail="Observation commerciale désactivée.")
+    try:
+        signatures=request.headers.getlist("stripe-signature")
+        if len(signatures)!=1:
+            raise HTTPException(401,detail="Signature commerciale invalide.")
+        body=bytearray()
+        async for part in request.stream():
+            if len(body)+len(part)>MAX_BODY:
+                raise HTTPException(413,detail="Notification trop volumineuse.")
+            body.extend(part)
+        result=capture_stripe(db,bytes(body),signatures[0],os.environ)
+        db.commit()
+        return result
+    except StripeReview as exc:
+        db.rollback()
+        # Unrecognized, malformed, or ambiguous proof never changes rights.
+        code=401 if str(exc) in {"signature","signature_stale","wrong_account","stripe_event_scope"} else 409
+        raise HTTPException(code,detail="Observation commerciale à rapprocher.") from None
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(503,detail="Observation commerciale indisponible.") from None
 
 @router.post("/test")
 async def systemeio_webhook_test(data: SystemeioTestPayload, db: Session = Depends(get_db), user=Depends(get_current_user)):

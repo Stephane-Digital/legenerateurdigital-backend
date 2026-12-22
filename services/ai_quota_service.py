@@ -349,6 +349,45 @@ def sync_commercial_plan(db: Session, user_id: int, plan: str) -> None:
     db.flush()
 
 
+
+def renew_native_commercial_quota(db: Session, user_id: int, plan: str) -> dict:
+    """Only called inside the verified native payment receipt transaction.
+
+    Reset monthly buckets once; keep effective rights, override, daily usage,
+    historical daily buckets, and all business data intact. Canonical row lock
+    serializes this operation against generation and Coach reservation/settlement.
+    Caller stores the returned consumption snapshot with the paid-cycle receipt.
+    """
+    from fastapi import HTTPException
+    from sqlalchemy import text
+    if plan not in {"essentiel", "pro", "ultime"} or QuotaModel is None:
+        raise HTTPException(409, detail="Renouvellement à rapprocher.")
+    uid=int(user_id)
+    row=db.query(QuotaModel).filter(QuotaModel.user_id==uid,QuotaModel.feature==_CANONICAL_FEATURE).populate_existing().with_for_update().one_or_none()
+    if row is None:
+        raise HTTPException(409, detail="Quota canonique à rapprocher.")
+    base=db.execute(text("SELECT base_plan FROM user_plan_state WHERE user_id=:uid FOR UPDATE"),{"uid":uid}).scalar_one_or_none()
+    if base!=plan:
+        raise HTTPException(409, detail="Plan commercial à rapprocher.")
+    state=get_plan_state(db,user_id=uid,base_plan=plan)
+    require_generation_access(db,uid,state=state)
+    effective=state.get("effective_plan")
+    if effective not in {"essentiel","pro","ultime","azur"} or _get_plan(row)!=effective or _get_limit(row)!=_default_limit_for_plan(effective):
+        raise HTTPException(409, detail="Quota effectif à rapprocher.")
+    legacy=db.query(QuotaModel).filter(QuotaModel.user_id==uid,QuotaModel.feature=="coach").populate_existing().with_for_update().one_or_none()
+    if legacy is not None and (_get_plan(legacy)!=effective or _get_limit(legacy)!=_get_limit(row)):
+        raise HTTPException(409, detail="Quota historique à rapprocher.")
+    before={"global_used":_get_used(row),"coach_used":_get_used(legacy) if legacy is not None else None}
+    if any(v is not None and v<0 for v in before.values()):
+        raise HTTPException(409, detail="Compteur à rapprocher.")
+    for bucket in (row,legacy):
+        if bucket is not None:
+            _set_used(bucket,0)
+            _set_remaining(bucket,_get_limit(bucket))
+            db.add(bucket)
+    db.flush()
+    return before
+
 def update_quota(db: Session, user_id: int, amount: int, feature: str = _CANONICAL_FEATURE, *, commit: bool = True):
     """Décrémente réellement le quota IA.
 

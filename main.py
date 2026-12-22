@@ -9,7 +9,7 @@ import os
 if (os.getenv("APP_ENV", "").strip().lower() == "preproduction"
         or os.getenv("LGD_PREPROD_BOOTSTRAP") == "1"
         or os.getenv("RENDER_SERVICE_NAME") == "lgd-trial-shield-backend-test"
-        or os.getenv("RENDER_GIT_BRANCH") == "test/ter-4-2-a-trial-expiration"):
+        or os.getenv("RENDER_GIT_BRANCH") in ("test/ter-4-2-a-trial-expiration", "test/final-prod-3-native-capture")):
     raise RuntimeError("Preproduction requires Dockerfile.preprod; business startup disabled.")
 
 from fastapi import FastAPI

@@ -126,7 +126,7 @@ def _database_guard():
     engine.dispose()
 
 
-def build_api(access_key, health_check, storage=None, storage_engine=None, memory_engine=None):
+def build_api(access_key, health_check, storage=None, storage_engine=None, memory_engine=None, native_capture=None):
     # Called only by validated Render startup or disposable CI.
     from routes import auth,auth_activation,ai_quota,admin_trial_shield
     from services.auth_service import get_current_user as bearer_user
@@ -148,6 +148,9 @@ def build_api(access_key, health_check, storage=None, storage_engine=None, memor
     if seen!=ALLOWED:
         raise boot.PreprodRejected("Unexpected business route inventory.")
     app.include_router(selected)
+    if native_capture is not None:
+        from preprod_native_capture import install as install_capture
+        install_capture(app,native_capture)
     if storage is not None:
         from preprod_business_assets import install
         if storage_engine is None:
@@ -173,6 +176,8 @@ def build_api(access_key, health_check, storage=None, storage_engine=None, memor
         result = {"status":"ok","environment":"test","database":"verified","schema":schema.VERSION,
                 "mode":"business_core","business_routes":True,"external_services":"disabled"}
 
+        if native_capture is not None:
+            result["native_capture"]="capture_only"
         if storage is not None:
             result.update(external_services="r2_test_only",business_storage="ready")
         if memory_engine is not None:
@@ -192,6 +197,11 @@ def build_api(access_key, health_check, storage=None, storage_engine=None, memor
     async def require_test_access(request:Request,call_next):
         origin=request.headers.get("origin")
         public=request.method=="GET" and request.url.path=="/health"
+        capture=False
+        if native_capture is not None:
+            from preprod_native_capture import permitted
+            capture=permitted(native_capture,request.method,request.url.path,request.headers.get("host"),
+                              request.url.query,origin)
         b5 = (os.getenv("LGD_PREPROD_B5")=="live-rollback-v1"
               and request.url.path in ("/b5","/b5/start","/b5/widget","/b5/verify"))
         b6 = (os.getenv("LGD_PREPROD_B6")=="vercel-rollback-v1"
@@ -206,7 +216,7 @@ def build_api(access_key, health_check, storage=None, storage_engine=None, memor
             response=JSONResponse(status_code=403,content={"detail":"TEST request refused"})
         elif not b5 and not b6 and origin and origin!=ORIGIN:
             response=JSONResponse(status_code=403,content={"detail":"TEST origin refused"})
-        elif not b5 and not b6 and not public and not hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode()):
+        elif not b5 and not b6 and not public and not capture and not hmac.compare_digest(request.headers.get("x-lgd-preprod-key","").encode(),access_key.encode()):
             response=JSONResponse(status_code=401,content={"detail":"TEST access required"})
         else:
             try:
@@ -265,13 +275,17 @@ def create_app():
                 hosted_schema(runtime.db)
             if alex_mode=="read-v1":
                 alex_schema(runtime.db)
+        from preprod_native_capture import configure as configure_capture
+        native_capture=configure_capture(os.environ)
+        if native_capture is not None and (init!="off" or alex_init!="off"):
+            raise boot.PreprodRejected("Native capture conflicts with schema maintenance")
         configure_runtime(runtime)
         sys.addaudithook(reject_python_egress)
         _database_guard()
         from services.trial_email_service import _load_lists
         _load_lists()
         from database import engine
-        app=build_api(runtime.keys[0],health_check,storage=storage,memory_engine=engine if alex_mode=="read-v1" else None)
+        app=build_api(runtime.keys[0],health_check,storage=storage,memory_engine=engine if alex_mode=="read-v1" else None,native_capture=native_capture)
         if diagnostic:
             from database import engine
             from preprod_b73c3d import install

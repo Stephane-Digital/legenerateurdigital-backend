@@ -12,6 +12,7 @@ import preprod_schema
 
 SERVICE = "lgd-trial-shield-backend-test"
 BRANCH = "test/ter-4-2-a-trial-expiration"
+CAPTURE_BRANCH = "test/final-prod-3-native-capture"
 REPO = "stephane-digital/legenerateurdigital-backend"
 DB = "lgd_trial_shield_test"
 ROLE = "lgd_test_user"
@@ -38,10 +39,12 @@ class Config:
 def load_config(env=None):
     e = os.environ if env is None else env
     required = {"APP_ENV": "preproduction", "LGD_PREPROD_BOOTSTRAP": "1",
-                "RENDER_SERVICE_NAME": SERVICE, "RENDER_GIT_BRANCH": BRANCH,
+                "RENDER_SERVICE_NAME": SERVICE,
                 "LGD_PREPROD_FRONTEND_ORIGIN": FRONT}
     if any(e.get(k) != v for k,v in required.items()):
         raise PreprodRejected("Bootstrap environment identity rejected.")
+    if e.get("RENDER_GIT_BRANCH") not in (BRANCH,CAPTURE_BRANCH):
+        raise PreprodRejected("Bootstrap TEST branch rejected.")
     if e.get("RENDER_GIT_REPO_SLUG","").lower() != REPO:
         raise PreprodRejected("Bootstrap repository rejected.")
     if any(v and k.startswith(BLOCKED_PREFIXES) for k,v in e.items()):
